@@ -1,0 +1,2613 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+
+<head>
+  <meta name="color-scheme" content="dark">
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>
+    مركز عمليات منظومة وكلاء Odoo HR | بوابة أتمتة إدخال الموظفين في Odoo
+  </title>
+  <!-- DESIGN-TASTE-FRONTEND: Libre Franklin + Source Serif 4 -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+
+  <!-- Fallback: IBM Plex Arabic + JetBrains Mono -->
+  <link
+    href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
+    rel="stylesheet" />
+    <!-- Modular Deconstructed Frontend Stylesheet -->
+  <link rel="stylesheet" href="/frontend/css/dashboard.css?v=20261127_10" />
+  <link rel="stylesheet"
+    href="https://fonts.googleapis.com/css2?family=Geologica:wght,CRSV,SHRP@200..500,0,0..100&display=swap">
+  <style>
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        scroll-behavior: auto !important;
+      }
+    }
+    body.reduce-motion-forced *, body.reduce-motion-forced *::before, body.reduce-motion-forced *::after {
+      animation: none !important;
+      transition: none !important;
+    }
+  </style>
+  <script>
+    function toggleReduceMotion() {
+      document.body.classList.toggle('reduce-motion-forced');
+    }
+  </script>
+  
+</head>
+
+<body>
+  <!-- ==================== FIXED TOP NAVIGATION (2-TIER ENTERPRISE APP SHELL) ==================== -->
+  <header class="top-nav">
+    <!-- TIER 1: BRAND IDENTITY & SYSTEM SCOPE BAR -->
+    <div class="top-nav-bar">
+      <a href="/" class="nav-brand-area">
+        <div class="nav-brand-icon">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z">
+            </path>
+          </svg>
+          <span class="nav-brand-pulse"></span>
+        </div>
+        <div>
+          <h1 class="nav-brand-title" style="
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin: 0;
+                font-size: 16px;
+                font-weight: 700;
+              ">
+            <span>سراج • مركز عمليات منظومة الوكلاء</span>
+            <!-- Live Cognitive AI Waves beside Seraj title -->
+            <div class="seraj-cognitive-wave" title="موجات نشاط وجاهزية الوكيل سراج الحية" aria-label="موجات نشاط سراج">
+              <span class="seraj-wave-bar"></span>
+              <span class="seraj-wave-bar"></span>
+              <span class="seraj-wave-bar"></span>
+              <span class="seraj-wave-bar"></span>
+              <span class="seraj-wave-bar"></span>
+            </div>
+          </h1>
+          <div class="nav-brand-subtitle">
+            منظومة حوكمة وكلاء الموارد البشرية Odoo HR
+          </div>
+        </div>
+      </a>
+
+      <!-- Global Controls: Company Selection & Live Telemetry Cluster -->
+      <div class="nav-controls">
+        <!-- Interactive Agent HQ Portal Link -->
+        <a href="/hq" target="_blank" rel="noopener noreferrer" class="hq-portal-btn" id="btnTopNavHq"
+          title="فتح مقر شركة سراج الذكي ومحاكاة الوكلاء ثنائية الأبعاد (2D HQ Simulation)">
+          <span class="hq-portal-icon" aria-hidden="true">🏢</span>
+          <span>مقر الوكلاء التفاعلي</span>
+          <span class="hq-portal-badge">HQ</span>
+        </a>
+
+        <div class="scope-pill" title="المنشأة المحددة للعمليات">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor">
+            <path d="M3 21h18"></path>
+            <path d="M9 8h1"></path>
+            <path d="M9 12h1"></path>
+            <path d="M9 16h1"></path>
+            <path d="M14 8h1"></path>
+            <path d="M14 12h1"></path>
+            <path d="M14 16h1"></path>
+            <path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16"></path>
+          </svg>
+          <select id="companySelector" aria-label="الشركة الحالية" onchange="handleCompanyChange(this.value)">
+            <option value="">جاري فحص الشركات المتاحة…</option>
+          </select>
+        </div>
+
+        <div class="telemetry-cluster">
+          <button type="button" id="aiEngineStatusBadge" class="stream-status-pill"
+            title="إعدادات محرك الذكاء الاصطناعي" onclick="switchView('view-settings')">
+            <span class="stream-dot" id="aiEngineStatusDot" style="background: var(--color-phosphor-green)"></span>
+            <span id="aiEngineStatusText">AI: جارٍ الفحص…</span>
+          </button>
+
+          <div id="odooConnectionBadge" class="stream-status-pill is-disconnected"
+            title="حالة الاتصال بقاعدة بيانات Odoo">
+            <span class="stream-dot" id="odooStatusDot" style="background: var(--color-coral)"></span>
+            <span id="odooStatusText">Odoo: جاري الفحص…</span>
+          </div>
+
+          <div id="liveStreamBadge" class="stream-status-pill" title="حالة بث الأحداث والتتبع اللحظي">
+            <span class="stream-dot"></span>
+            <span id="streamStatusText">تتبع الأحداث جاهز</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TIER 2: PRIMARY NAVIGATION ROW (FULL HORIZONTAL VISIBILITY) -->
+    <div class="nav-sub-bar">
+      <nav class="nav-tabs" role="tablist" aria-label="أقسام مركز العمليات" onkeydown="handleTabNavigation(event)">
+        <button class="nav-tab-btn is-active" role="tab" aria-selected="true" aria-controls="view-cockpit"
+          id="tab-cockpit" data-view="view-cockpit" onclick="switchView('view-cockpit')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span>المحادثة والتشغيل</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-upload" id="tab-upload"
+          data-view="view-upload" onclick="switchView('view-upload')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <span>مركز استيراد الملفات</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-services"
+          id="tab-services" data-view="view-services" onclick="switchView('view-services')">خدمات الموارد البشرية</button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-operations" id="tab-operations"
+          data-view="view-operations" onclick="switchView('view-operations')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <line x1="8" y1="6" x2="21" y2="6"></line>
+            <line x1="8" y1="12" x2="21" y2="12"></line>
+            <line x1="8" y1="18" x2="21" y2="18"></line>
+            <line x1="3" y1="6" x2="3.01" y2="6"></line>
+            <line x1="3" y1="12" x2="3.01" y2="12"></line>
+            <line x1="3" y1="18" x2="3.01" y2="18"></line>
+          </svg>
+          <span>سجل العمليات</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-agents" id="tab-agents"
+          data-view="view-agents" onclick="switchView('view-agents')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+            <circle cx="9" cy="7" r="4"></circle>
+            <path d="M23 21v-2a4 4 0 0 0-3-3.87"></path>
+            <path d="M16 3.13a4 4 0 0 1 0 7.75"></path>
+          </svg>
+          <span>وكلاء المنظومة</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-sijil" id="tab-sijil"
+          data-view="view-sijil" onclick="switchView('view-sijil')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+          </svg>
+          <span>سجل والمطابقة</span>
+        </button>
+        <button class="nav-tab-btn" role="tab" aria-selected="false" aria-controls="view-settings" id="tab-settings"
+          data-view="view-settings" onclick="switchView('view-settings')">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="16" height="16">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path
+              d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z">
+            </path>
+          </svg>
+          <span>الإعدادات والربط</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <!-- ==================== LOCKDOWN & ODOO CONNECTION ALERT BANNER ==================== -->
+  <div id="odooDisconnectedBanner" style="
+        display: none;
+        align-items: center;
+        justify-content: space-between;
+        background: rgba(var(--bad-rgb),0.14);
+        border: 1px solid var(--color-coral);
+        border-radius: 12px;
+        padding: 16px 24px;
+        margin: 20px auto 0 auto;
+        max-width: 1400px;
+        color: var(--color-snow);
+        font-size: 13.5px;
+      ">
+    <div style="display: flex; align-items: center; gap: 16px">
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="var(--color-coral)" stroke-width="2">
+        <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+        <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+      </svg>
+      <div>
+        <div style="
+              font-weight: 800;
+              color: var(--bad);
+              font-size: 15px;
+              display: flex;
+              align-items: center;
+              gap: 10px;
+            ">
+          <span>المنظومة في وضع الأمان المقيد</span>
+          <span style="
+                background: rgba(var(--bad-rgb),0.35);
+                border: 1px solid var(--color-coral);
+                border-radius: 6px;
+                padding: 2px 10px;
+                font-size: 12px;
+                font-weight: 700;
+                color: var(--ink);
+              ">مسموح فقط بالإعدادات</span>
+        </div>
+        <div style="
+              color: var(--color-silver-mist);
+              font-size: 13px;
+              margin-top: 5px;
+              line-height: 1.6;
+            ">
+          تم قفل كافة أقسام المنظومة (غرفة العمليات، الدردشة، الوكلاء، وسجل
+          العمليات) لعدم وجود اتصال صالح بخادم Odoo.<br />
+          الوصول مقتصر حصرياً على صفحة <strong>الإعدادات</strong> لإدخال
+          بيانات الخادم وقاعدة البيانات والتحقق منها لإلغاء القفل.
+          <span id="odooBannerErrorDetail" style="
+                color: var(--bad);
+                font-family: var(--font-mono);
+                font-size: 12px;
+                display: block;
+                margin-top: 3px;
+              "></span>
+        </div>
+      </div>
+    </div>
+    <button class="btn btn-sm btn-primary" onclick="switchView('view-settings')" style="
+          white-space: nowrap;
+          font-weight: 700;
+          padding: 10px 20px;
+          font-size: 13.5px;
+          border-radius: 8px;
+          background: var(--color-coral);
+          border-color: var(--color-coral);
+          cursor: pointer;
+          display: flex;
+          align-items: center;
+          gap: 8px;
+        ">
+      الانتقال لصفحة الإعدادات
+    </button>
+  </div>
+
+  <!-- ==================== MAIN CONTENT ==================== -->
+
+  <main class="main-wrapper">
+    <!-- ==================== VIEW 1: المحادثة والتشغيل ==================== -->
+    <section id="view-cockpit" class="view-section is-visible" role="tabpanel" aria-labelledby="tab-cockpit">
+      <!-- AGENT CHARACTERS STRIP (21ST.DEV EXECUTIVE 8-AGENT COMMAND DOCK) -->
+      <div class="panel-card agents-ribbon-card">
+        <div class="agents-ribbon-header">
+          <div style="
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                flex-wrap: wrap;
+              ">
+            <div style="display: flex; align-items: center; gap: 8px">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="var(--agent-seraj)" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 14 14"></polyline>
+              </svg>
+              <span style="
+                    font-size: 13.5px;
+                    font-weight: 700;
+                    color: var(--color-snow);
+                  ">منظومة الوكلاء الثمانية:</span>
+            </div>
+            <!-- 21st.dev Pulse Badge -->
+            <span class="badge badge-neutral" id="dockGlobalStatusBadge" role="status">
+              <span class="status-indicator-ping"></span>
+              <span id="dockGlobalStatusText">جاهز</span>
+            </span>
+          </div>
+
+          <div class="routing-pipeline-strip" id="dockRoutingPipeline" role="group" aria-labelledby="routingLabel">
+            <span id="routingLabel" class="routing-label">مسار التوجيه</span>
+            <span class="routing-step-tag active" id="route-step-user">المشغّل</span>
+            <svg class="routing-arrow" aria-hidden="true" viewBox="0 0 16 16"><path d="M13 8H3m0 0 4-4M3 8l4 4"/></svg>
+            <span class="routing-step-tag active" id="route-step-seraj">سراج</span>
+            <svg class="routing-arrow" aria-hidden="true" viewBox="0 0 16 16"><path d="M13 8H3m0 0 4-4M3 8l4 4"/></svg>
+            <span class="routing-step-tag" id="route-step-target">الوكيل المختص</span>
+          </div>
+        </div>
+        <div class="agents-strip" id="agentsStrip">
+          <!-- Dynamic Agent Cards via renderAgentsStrip -->
+        </div>
+
+      </div>
+
+      <div class="cockpit-grid">
+        <!-- RIGHT: غرفة محادثة سراج -->
+        <div id="mainChatBox" class="panel-card chat-box">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <div class="msg-avatar" style="
+                    border-color: var(--agent-seraj);
+                    overflow: hidden;
+                    background: var(--paper-2);
+                    margin-top: 0;
+                    width: 36px;
+                    height: 36px;
+                    border-radius: 50%;
+                  ">
+                <img src="/images/seraj.webp" alt="سراج" style="
+                      width: 100%;
+                      height: 100%;
+                      object-fit: cover;
+                      display: block;
+                    " onerror="this.src = '/images/svg/seraj.svg'" />
+              </div>
+              <div>
+                <div class="panel-title" style="font-size: 14.5px; font-weight: 700">
+                  المحادثة التنفيذية مع «سراج»
+                  <span style="
+                        font-size: 11px;
+                        color: var(--color-smoke);
+                        font-weight: normal;
+                      ">(المنسق العام)</span>
+                </div>
+                <div id="serajEngineSubtitle" aria-live="polite" style="font-size: 11.5px; color: var(--color-silver-mist)">
+                  يظهر المحرك بعد وصول الرد
+                </div>
+              </div>
+            </div>
+            <div class="chat-header-actions">
+              <div id="serajStateBadge" class="chat-status-pill" role="status">
+                <span class="status-indicator-ping" style="width: 5px; height: 5px"></span>
+                <span>جاهز للأوامر</span>
+              </div>
+              <!-- Custom Session Dropdown / Popover -->
+              <div class="chat-session-menu-wrap" style="position: relative;">
+                <button type="button" id="sessionMenuBtn" class="btn-chat-header session-menu-btn"
+                  onclick="toggleSessionPopover(event)" aria-haspopup="true" aria-expanded="false"
+                  title="سجل الجلسات والمحادثات السابقة">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;">
+                    <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+                  </svg>
+                  <span id="sessionMenuCurrentLabel">سجل الجلسات</span>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 10px; height: 10px; margin-right: 2px;">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </button>
+                <div id="sessionPopoverMenu" class="session-popover-menu" style="display: none;" role="menu">
+                  <div class="session-popover-header">
+                    <span>المحادثات السابقة</span>
+                    <span id="sessionPopoverCount" class="badge badge-neutral" style="font-size: 10px; padding: 1px 6px;">0</span>
+                  </div>
+                  <div id="sessionPopoverList" class="session-popover-list">
+                    <!-- Dynamic sessions -->
+                  </div>
+                  <div class="session-popover-footer">
+                    <button type="button" class="btn-clear-all-sessions" onclick="clearAllChatSessions(event)" title="مسح وتصفير كافة الجلسات السابقة">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 12px; height: 12px;">
+                        <polyline points="3 6 5 6 21 6"></polyline>
+                        <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                      </svg>
+                      <span>مسح جميع الجلسات</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <button type="button" class="btn-chat-header btn-new-session" onclick="startNewChatSession()"
+                title="بدء محادثة جديدة وتصفير الجلسة" aria-label="جلسة جديدة">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px">
+                  <line x1="12" y1="5" x2="12" y2="19"></line>
+                  <line x1="5" y1="12" x2="19" y2="12"></line>
+                </svg>
+                <span>جلسة جديدة</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Categorized Quick Action Chips -->
+          <details id="quickActionChipsBar" class="quick-actions">
+            <summary>إجراءات سريعة</summary>
+            <div class="quick-action-list">
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('أضف موظف جديد باسم ')" title="إضافة موظف جديد وتجهيز خطة الاعتماد">إضافة موظف</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('أضف قسماً جديداً باسم ')" title="إضافة قسم جديد في الهيكل التنظيمي">إضافة قسم</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('أضف وظيفة جديدة باسم ')" title="إضافة مسمى وظيفي جديد">إضافة وظيفة</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('عدل راتب الموظف ')" title="تعديل الراتب الأساسي لموظف">تعديل راتب</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('عدل مسمى الموظف ')" title="تعديل المسمى الوظيفي لموظف">تعديل مسمى</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('انقل الموظف ')" title="نقل موظف إلى قسم آخر">نقل موظف</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('أرشف الموظف رقم ')" title="أرشفة سجل موظف (active=False)">أرشفة موظف</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('استرجع الموظف رقم ')" title="استرجاع موظف من الأرشيف (active=True)">استعادة موظف</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('حذف نهائي للموظف رقم ')" title="حذف نهائي محكوم عبر بوابة كاتب المعزولة">حذف محكوم</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('احسب مكافأة نهاية الخدمة لموظف راتب 10000 خدمة 5 سنوات')" title="احتساب مكافأة نهاية الخدمة وفق المواد 84 و 85">مكافأة نهاية الخدمة</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('احسب استقطاع التأمينات الاجتماعية GOSI لراتب 8000')" title="احتساب التأمينات وساند">تأمينات GOSI</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('احسب أجر العمل الإضافي 10 ساعات لراتب 6000')" title="احتساب أجر الساعات الإضافية م/107">عمل إضافي</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('كم رصيد الإجازة السنوية لموظف خدمته 6 سنوات؟')" title="استحقاق الإجازة السنوية م/109">رصيد إجازات</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('كم عدد الموظفين النشطين في المنشأة الحالية؟')" title="استعلام عدد الموظفين عبر فاحص">عدد الموظفين</button>
+              <button type="button" class="btn btn-sm btn-secondary" onclick="fillPrompt('استعرض قائمة الأقسام المعتمدة في Odoo')" title="استعراض الأقسام عبر فاحص">الأقسام المعتمدة</button>
+            </div>
+          </details>
+
+          <!-- Messages Container -->
+          <div id="chatMessages" class="chat-messages">
+            <!-- Welcome Message -->
+            <div class="msg-bubble msg-assistant">
+              <div class="msg-avatar" style="
+                    border-color: var(--agent-seraj);
+                    overflow: hidden;
+                    background: var(--paper-2);
+                  ">
+                <img src="/images/seraj.webp" alt="سراج" style="
+                      width: 100%;
+                      height: 100%;
+                      object-fit: cover;
+                      display: block;
+                    " onerror="this.src = '/images/svg/seraj.svg'" />
+              </div>
+              <div class="msg-content-wrapper">
+                <div class="msg-meta">
+                  <span>سراج</span> • <span class="mono">الآن</span>
+                </div>
+                <div class="msg-card">
+                  أنا «سراج» المنسق والمحاور العام لمنظومة وكلاء
+                  Odoo HR.<br />
+                  يمكنك سؤالي عن نظام العمل السعودي، الاستعلام عن الموظفين،
+                  طلب تعديل البيانات أو أرشفتها، أو إرفاق ملفات إكسل للفحص
+                  المباشر.<br />
+                  تخضع كل عملية للتدقيق الصارم ولا يتم التنفيذ إلا عبر مسار
+                  محكوم وموثق لدى «سجل».
+                </div>
+              </div>
+            </div>
+            <!-- Typing Indicator (hidden by default) -->
+            <div id="typingIndicator" class="typing-indicator msg-bubble msg-assistant" role="status"
+              aria-label="سراج يكتب الرد" aria-live="polite">
+              <div class="msg-avatar" style="
+                    border-color: var(--agent-seraj);
+                    overflow: hidden;
+                    background: var(--paper-2);
+                  ">
+                <img src="/images/seraj.webp" alt="سراج" style="
+                      width: 100%;
+                      height: 100%;
+                      object-fit: cover;
+                      display: block;
+                    " onerror="this.src = '/images/svg/seraj.svg'" />
+              </div>
+              <div class="typing-dots">
+                <div class="typing-dot"></div>
+                <div class="typing-dot"></div>
+                <div class="typing-dot"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Chat Input Area with Floating Island Composer -->
+          <div class="chat-input-area">
+            <!-- Floating Island Composer Form -->
+            <form id="chatForm" class="composer-island" onsubmit="handleChatSubmit(event)"
+              ondragover="handleChatDragOver(event)" ondragleave="handleChatDragLeave(event)"
+              ondrop="handleChatDrop(event)">
+              <!-- Hidden Excel Input for direct inspection -->
+              <input type="file" id="chatExcelFileInput" accept=".xlsx,.xls" style="display: none"
+                onchange="handleChatExcelSelected(this)" />
+
+              <!-- Textarea box -->
+              <label class="sr-only" for="chatInput">رسالتك إلى سراج</label>
+              <div class="composer-textarea-box">
+                <textarea id="chatInput" class="composer-textarea" aria-label="رسالتك إلى سراج"
+                  placeholder="اكتب طلبك أو استفسارك إلى سراج، أو اسحب وأفلت ملف Excel هنا…" rows="2"
+                  onkeydown="handleTextareaKeyDown(event)" oninput="autoResizeTextarea(this)"></textarea>
+              </div>
+
+              <!-- Drag Overlay -->
+              <div class="composer-drag-overlay">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span>أفلت ملف Excel هنا لفحصه</span>
+              </div>
+
+              <!-- Bottom Accessory Toolbar -->
+              <div class="composer-toolbar">
+                <div class="composer-tools-left">
+                  <!-- Attachment tool button -->
+                  <button type="button" class="composer-tool-btn" onclick="triggerChatExcelUpload()"
+                    title="إرفاق ملف Excel وفحصه فوراً بواسطة سراج وفاحص">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <path
+                        d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48">
+                      </path>
+                    </svg>
+                    <span>إرفاق Excel</span>
+                  </button>
+
+                  <!-- Agent Command Guide modal toggle -->
+                  <button type="button" class="composer-tool-btn" onclick="toggleQuickPromptsModal(true)"
+                    title="عرض دليل وأمثلة لأوامر المنظومة">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+                      stroke-linejoin="round">
+                      <polyline points="4 17 10 11 4 5"></polyline>
+                      <line x1="12" y1="19" x2="20" y2="19"></line>
+                    </svg>
+                    <span>أمثلة الأوامر</span>
+                  </button>
+                </div>
+
+                <div class="composer-tools-right">
+                  <span class="composer-hint">Shift+Enter لسطر جديد</span>
+                  <!-- Send button with tactile scale-on-press and optical alignment -->
+                  <button type="submit" id="chatSendBtn" aria-label="أرسل الرسالة" class="btn-composer-send">
+                    <span>إرسال</span>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <line x1="22" y1="2" x2="11" y2="13"></line>
+                      <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </form>
+
+            <div class="composer-footer">
+              <span class="composer-footer-text">
+                <svg viewBox="0 0 24 24" fill="none" stroke="var(--agent-seraj, var(--ink))" stroke-width="2" style="
+                      width: 13px;
+                      height: 13px;
+                      display: inline-block;
+                      vertical-align: -2px;
+                      margin-left: 4px;
+                    ">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                </svg>
+                تعديلات Odoo تتطلب الاعتماد البشري.
+              </span>
+            </div>
+          </div>
+
+          <!-- Drag-to-Resize Handles -->
+          <div id="chatSideResizeHandle" tabindex="0" role="separator" aria-orientation="vertical" aria-controls="mainChatBox" aria-label="تغيير عرض المحادثة" class="chat-side-resize-handle" title="اسحب أو استخدم السهمين لليمين واليسار لتغيير العرض">
+            <div class="chat-side-grip"></div>
+          </div>
+          <div id="chatBottomResizeHandle" tabindex="0" role="separator" aria-orientation="horizontal" aria-controls="mainChatBox" aria-label="تغيير ارتفاع المحادثة" class="chat-resize-handle" title="اسحب أو استخدم السهمين لأعلى ولأسفل لتغيير الارتفاع">
+            <div class="chat-resize-grip"></div>
+          </div>
+          <div id="chatCornerResizeHandle" tabindex="0" role="group" aria-label="تغيير عرض المحادثة وارتفاعها" class="chat-corner-resize-handle" title="اسحب قطرياً لتعديل العرض والارتفاع معاً">
+            <svg viewBox="0 0 16 16" width="10" height="10" fill="currentColor">
+              <path d="M14 14H12V12H14V14ZM14 10H12V8H14V10ZM10 14H8V12H10V14ZM14 6H12V4H14V6ZM6 14H4V12H6V14Z"/>
+            </svg>
+          </div>
+        </div>
+
+        <!-- LEFT: خريطة الوكلاء وسير العملية -->
+        <div class="process-panel">
+          <!-- Operation Header Bar -->
+          <div class="panel-card operation-summary-card">
+            <div style="
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: center;
+                  flex-wrap: wrap;
+                  gap: 10px;
+                ">
+              <div style="display: flex; align-items: center; gap: 10px">
+                <span class="operation-summary-label">العملية الحالية:</span>
+                <span id="activeOpIdBadge" class="badge badge-neutral mono">—</span>
+              </div>
+              <div style="display: flex; gap: 8px">
+                <span id="activeOpAgentBadge" class="badge badge-neutral">سراج</span>
+                <span id="activeOpStatusBadge" class="badge badge-success">جاهز</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- ==================== 21ST.DEV HITL APPROVAL GATE WITH PARAMETER DIFF TABLE ==================== -->
+          <div id="hitlApprovalGateBanner" class="ai-approval-card panel-card" style="display: none">
+            <div class="approval-card-top">
+              <div class="approval-card-title">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <path d="M12 8v4"></path>
+                  <path d="M12 16h.01"></path>
+                </svg>
+                <span>بوابة الاعتماد البشري المحكوم (HITL Gate)</span>
+              </div>
+              <div class="approval-countdown-badge">
+                <span class="status-indicator-ping" style="
+                      width: 5px;
+                      height: 5px;
+                      background: var(--color-amber);
+                    "></span>
+                <span id="hitlTtlCountdown" class="mono hitl-timer" style="font-size: 11.5px">05:00</span>
+              </div>
+            </div>
+
+            <div id="hitlGateSubtitle" style="
+                  font-size: 12px;
+                  color: var(--color-silver-mist);
+                  line-height: 1.5;
+                  margin-bottom: 10px;
+                ">
+              اكتمل تدقيق وفحص البيانات. تقتضي سياسة الأمان توقيعك البشري
+              الصريح قبل سماح «حارس» لـ «كاتب» بتعديل قاعدة Odoo:
+            </div>
+
+            <!-- Parameter Diff Review Table -->
+            <div class="approval-diff-table-container">
+              <table class="approval-diff-table">
+                <thead>
+                  <tr>
+                    <th>الموظف</th>
+                    <th>الحقل المعدل</th>
+                    <th>القيمة السابقة</th>
+                    <th>القيمة الجديدة (قابلة للتعديل الحي)</th>
+                    <th style="width: 36px; text-align: center;">إجراء</th>
+                  </tr>
+                </thead>
+                <tbody id="hitlDiffTableBody">
+                  <tr>
+                    <td colspan="5" style="color:var(--color-smoke); text-align: center; padding: 12px;">لا توجد تعديلات معلقة</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- HITL Live Controls Row -->
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 8px; margin-bottom: 12px; flex-wrap: wrap; gap: 8px;">
+              <div style="position: relative; display: inline-block;">
+                <button type="button" id="btnHitlAddField" onclick="toggleHitlFieldPicker()" style="display: none; background: var(--paper-2); border: 1px dashed var(--rule-strong); color: var(--color-gold); font-size: 12px; padding: 5px 12px; border-radius: 4px; align-items: center; gap: 6px; cursor: pointer;">
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                  <span>+ إضافة حقل للعملية</span>
+                </button>
+                <div id="hitlFieldPickerMenu" style="display: none; position: absolute; bottom: 100%; right: 0; margin-bottom: 6px; background: var(--paper-2); border: 1px solid var(--rule-strong); border-radius: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); width: 290px; max-height: 280px; overflow-y: auto; z-index: 100; padding: 6px;"></div>
+              </div>
+              <span id="hitlPlanCodeBadge" style="font-size: 11px; color: var(--color-silver-mist); font-family: var(--font-mono);"></span>
+            </div>
+
+            <div class="approval-actions-row">
+              <button type="button" class="btn-approval-confirm" onclick="executeHitlApproval()">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5">
+                  <polyline points="20 6 9 17 4 12"></polyline>
+                </svg>
+                <span>اعتماد التعديلات وقيدها في Odoo 🡰</span>
+              </button>
+              <button type="button" class="btn-approval-deny" onclick="executeHitlCancel()">
+                رفض الإجراء
+              </button>
+            </div>
+          </div>
+
+          <!-- Recorded operation events -->
+          <div class="panel-card" id="processStepperCard">
+            <div class="panel-header" style="
+                  margin-bottom: 12px;
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: flex-start;
+                  flex-wrap: wrap;
+                  gap: 8px;
+                ">
+              <div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="var(--color-phosphor-green)"
+                    stroke-width="2">
+                    <polyline points="9 18 15 12 9 6"></polyline>
+                  </svg>
+                  <div class="panel-title" style="margin: 0">
+                    خط سير العملية
+                  </div>
+                </div>
+                <div id="stepperSubtitle" style="
+                      font-size: 11.5px;
+                      color: var(--color-silver-mist);
+                      margin-top: 3px;
+                    ">
+                </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <span id="processStepCount" class="mono" style="
+                      font-size: 12px;
+                      color: var(--color-silver-mist);
+                      background: rgba(var(--ink-rgb),0.04);
+                      padding: 3px 10px;
+                      border-radius: 4px;
+                      border: 1px solid var(--rule);
+                    ">0 خطوات</span>
+
+              </div>
+            </div>
+
+            <div id="processStepper" class="stepper-container">
+              <div style="
+                    padding: 24px;
+                    text-align: center;
+                    color: var(--color-smoke);
+                    font-size: 13px;
+                  ">
+                لا توجد عملية نشطة حالياً. اكتب طلباً في المحادثة لبدء تتبع
+                سير العملية.
+              </div>
+            </div>
+          </div>
+          <!-- ==================== REJECTION DETAILS TABLE ==================== -->
+          <div id="rejectionDetails" class="panel-card rejection-details-container expandable"
+            style="display: none; margin-top: 16px">
+            <div class="panel-header" style="
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: center;
+                ">
+              <div class="panel-title" style="color: var(--color-coral)">
+                تفاصيل الصفوف المرفوضة وأسباب عدم المطابقة
+              </div>
+              <button type="button" class="btn btn-sm btn-outline" onclick="toggleRejectionExpand()"
+                style="font-size: 12px">
+                توسيع عرض الجدول
+              </button>
+            </div>
+
+            <!-- Rejection Summary Bar (Phase 7.2) -->
+            <div id="rejectionSummaryBar" class="rejection-summary-bar">
+              <div class="summary-chip">
+                <span style="color: var(--color-silver-mist);">إجمالي الصفوف المرفوضة:</span>
+                <span id="rejectionTotalCount" class="mono" style="font-weight: 700; color: var(--color-coral);">0</span>
+              </div>
+              <div class="summary-chip">
+                <span style="color: var(--color-silver-mist);">قابلة للتصحيح التلقائي («مصلح»):</span>
+                <span id="rejectionFixableCount" class="mono" style="font-weight: 700; color: var(--color-amber);">0</span>
+              </div>
+              <div class="summary-chip">
+                <span style="color: var(--color-silver-mist);">تتطلب مراجعة يدوية:</span>
+                <span id="rejectionManualCount" class="mono" style="font-weight: 700; color: var(--color-snow);">0</span>
+              </div>
+            </div>
+
+            <div class="table-responsive" style="max-height: 400px; overflow-y: auto">
+              <table class="data-table rejection-details-table" style="width: 100%">
+                <thead>
+                  <tr>
+                    <th>رقم الصف (Row #)</th>
+                    <th>اسم الموظف</th>
+                    <th>سبب عدم المطابقة (Reason)</th>
+                    <th>الحقل</th>
+                    <th>القيمة</th>
+                    <th>الإجراء المقترح (Suggested Fix)</th>
+                    <th>تصحيح آلي</th>
+                  </tr>
+                </thead>
+                <tbody id="rejectionTableBody">
+                  <!-- Populated dynamically via displayRejectionDetails -->
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- ==================== CONDITIONAL ACTION BUTTONS ==================== -->
+          <div id="conditionalActions" class="panel-card" style="display: none">
+            <div class="panel-header" style="margin-bottom: 12px">
+              <div class="panel-title">خيارات معالجة السجلات واعتمادها</div>
+              <span style="font-size: 12px; color: var(--color-smoke)">حدد الإجراء المطلوب للصفوف السليمة</span>
+            </div>
+            <p style="
+                  font-size: 13px;
+                  color: var(--color-silver-mist);
+                  margin-bottom: 12px;
+                ">
+              توجد صفوف مقبولة خالية من الأخطاء وأخرى بحاجة لمراجعة أو تصحيح.
+              يرجى اختيار إجراء المتابعة:
+            </p>
+            <div class="button-group" style="display: flex; gap: 10px; flex-wrap: wrap">
+              <button onclick="approveConditional('execute')" class="btn btn-success" id="btnExecuteConditional"
+                style="padding: 10px 18px">
+                اعتماد السجلات السليمة فقط (<span id="acceptedCount" class="mono">0</span>
+                سجل)
+              </button>
+              <button onclick="approveConditional('fix')" class="btn btn-warning" id="btnFixConditional" style="
+                    padding: 10px 18px;
+                    background: var(--color-amber);
+                    color: var(--color-obsidian);
+                  ">
+                تشغيل التصحيح التلقائي («مصلح»)
+              </button>
+              <button onclick="approveConditional('cancel')" class="btn btn-danger" id="btnCancelConditional"
+                style="padding: 10px 18px; background: var(--color-coral)">
+                إلغاء العملية والتعديل اليدوي
+              </button>
+            </div>
+          </div>
+
+          <!-- ==================== AUTO-EXECUTE MESSAGE ==================== -->
+          <div id="autoExecuteMessage" class="panel-card" style="display: none">
+            <div class="alert alert-success" style="
+                  padding: 16px;
+                  border-radius: var(--radius-inputs);
+                  background: rgba(var(--ok-rgb),0.1);
+                  border: 1px solid var(--color-phosphor-green);
+                ">
+              <div class="alert-title" style="
+                    margin: 0 0 6px 0;
+                    font-weight: 700;
+                    color: var(--color-phosphor-green);
+                    font-size: 15px;
+                  ">
+                تم التحقق بنجاح — جاري تنفيذ السجلات المقبولة في Odoo...
+              </div>
+              <p style="margin: 0; font-size: 13px; color: var(--color-snow)">
+                كافة السجلات مطابقة لسياسات نظام العمل وقواعد Odoo. إجمالي
+                السجلات المعتمدة:
+                <span id="totalAcceptedRows" class="mono">0</span>
+              </p>
+            </div>
+          </div>
+
+          <!-- ==================== AGENT TIMELINE SECTION: FORENSIC AUDIT & COGNITIVE TRACE ==================== -->
+          <div id="agentTimeline" class="panel-card">
+            <div class="panel-header" style="
+                  margin-bottom: 12px;
+                  display: flex;
+                  justify-content: space-between;
+                  align-items: flex-start;
+                  flex-wrap: wrap;
+                  gap: 8px;
+                ">
+              <div>
+                <div style="display: flex; align-items: center; gap: 8px">
+                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--agent-seraj)"
+                    stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="10"></circle>
+                    <polyline points="12 6 12 12 16 14"></polyline>
+                  </svg>
+                  <div class="panel-title" style="margin: 0">
+                    سجل التتبع الزمني للوكلاء
+                  </div>
+                </div>
+
+              </div>
+              <div style="
+                    display: flex;
+                    align-items: center;
+                    gap: 8px;
+                    flex-wrap: wrap;
+                  ">
+                <span id="timelineCountBadge" class="mono" style="
+                      font-size: 11.5px;
+                      color: var(--color-silver-mist);
+                      font-variant-numeric: tabular-nums;
+                    ">0 أحداث مسجلة</span>
+                <span id="timelineStatusBadge" class="badge badge-neutral" style="font-size: 12px">في الانتظار</span>
+
+                <button type="button" id="btnToggleTimeline" onclick="toggleTimelineAccordion()"
+                  class="btn btn-sm btn-outline" style="
+                      font-size: 11px;
+                      padding: 3px 8px;
+                      border-color: var(--rule);
+                      color: var(--color-silver-mist);
+                      cursor: pointer;
+                    " title="طي أو توسيع سجل التتبع الزمني">
+                  <span id="toggleTimelineText">طي السجل ▴</span>
+                </button>
+              </div>
+            </div>
+            <div id="timelineContainer" class="timeline">
+              <div class="timeline-empty">
+                في انتظار بدء العمليات لعرض تتبع الوكلاء المباشر...
+              </div>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW: رفع واستيراد الملفات (Dedicated File Upload Hub) ==================== -->
+    <section id="view-upload" class="view-section" role="tabpanel" aria-labelledby="tab-upload">
+      <!-- Header Banner -->
+      <div class="panel-card" style="margin-bottom: 24px; padding: 20px 24px">
+        <div style="
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              flex-wrap: wrap;
+              gap: 16px;
+            ">
+          <div style="display: flex; align-items: center; gap: 16px">
+            <div style="
+                  width: 48px;
+                  height: 48px;
+                  border-radius: 12px;
+                  background: rgba(var(--ok-rgb),0.12);
+                  border: 1px solid var(--color-phosphor-green);
+                  display: flex;
+                  align-items: center;
+                  justify-content: center;
+                  color: var(--color-phosphor-green);
+                ">
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+            </div>
+            <div>
+              <div class="panel-title" style="font-size: 17px; font-weight: 700;">
+                مركز استيراد ملفات Excel والفحص الآمن
+              </div>
+            </div>
+          </div>
+          <div style="display: flex; gap: 10px">
+            <button class="btn btn-secondary" onclick="switchView('view-cockpit')">
+              <span>الانتقال إلى المحادثة مع سراج</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <details class="panel-card" id="excelRunHistory" ontoggle="loadExcelRunHistory(this)">
+        <summary class="panel-title">سجل فحوصات Excel</summary>
+        <p id="excelRunHistoryStatus" role="status"></p>
+        <ul id="excelRunHistoryList"></ul>
+      </details>
+
+      <!-- HR Domains 13-Module Catalog Strip (Phase 7.1) -->
+      <div class="panel-card hr-domain-selector-card template-section" id="templateForm" data-action="/api/template/generate" data-template-type="template_type">
+        <div class="panel-header" style="margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+          <div>
+            <div class="panel-title" style="font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 8px;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-phosphor-green)" stroke-width="2">
+                <rect x="3" y="3" width="7" height="7"></rect>
+                <rect x="14" y="3" width="7" height="7"></rect>
+                <rect x="14" y="14" width="7" height="7"></rect>
+                <rect x="3" y="14" width="7" height="7"></rect>
+              </svg>
+              <span>دليل مجالات الموارد البشرية الـ 13 وقوالبها التخصصية</span>
+            </div>
+          </div>
+          <div class="catalog-toolbar" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <label for="catalogTemplateLanguage" style="font-size: 12px; color: var(--color-silver-mist); font-weight: 500;">لغة القالب:</label>
+              <select id="catalogTemplateLanguage" style="padding: 6px 10px; font-size: 12px; border-radius: var(--radius-inputs); background: var(--color-ash); border: 1px solid var(--color-slate); color: var(--color-snow); font-family: var(--font-arabic);">
+                <option value="bilingual" selected>ثنائي اللغة (Bilingual AR / EN)</option>
+                <option value="ar">اللغة العربية فقط</option>
+                <option value="en">الإنجليزية فقط (English)</option>
+              </select>
+            </div>
+            <div style="display: flex; align-items: center; gap: 6px;">
+              <input type="checkbox" id="catalogIncludeExample" name="include_example_row" checked style="accent-color: var(--color-phosphor-green); cursor: pointer;" />
+              <label for="catalogIncludeExample" style="font-size: 12px; color: var(--color-snow); cursor: pointer;">تضمين صف استرشادي</label>
+            </div>
+            <button type="button" class="btn btn-sm btn-outline" onclick="downloadCatalogTemplate('master:all')" title="تحميل القالب النموذجي الشامل لكافة الأقسام" style="font-size: 12px; display: inline-flex; align-items: center; gap: 6px;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span>القالب الشامل (Master)</span>
+            </button>
+          </div>
+        </div>
+        <div class="hr-domains-grid" id="hrDomainsGrid">
+          <!-- Populated dynamically via JS with fallback cards -->
+        </div>
+      </div>
+
+      <!-- Main Upload Grid -->
+      <div class="upload-center-grid">
+        <!-- Card 1: Upload Zone & File Selection -->
+        <div class="panel-card">
+          <div class="panel-header">
+            <div class="panel-title">1. اختيار المنشأة والملف</div>
+            <span class="badge badge-neutral">Excel (.xlsx)</span>
+          </div>
+
+          <div style="margin-bottom: 16px">
+            <label for="dedicatedCompanySelect" style="
+                  display: block;
+                  font-size: 13px;
+                  font-weight: 600;
+                  color: var(--color-snow);
+                  margin-bottom: 8px;
+                ">
+              المنشأة المستهدفة:
+            </label>
+            <select id="dedicatedCompanySelect" onchange="handleDedicatedCompanyChange(this.value)" style="
+                  width: 100%;
+                  padding: 12px;
+                  border-radius: var(--radius-inputs);
+                  background: var(--color-ash);
+                  border: 1px solid var(--color-slate);
+                  color: var(--color-snow);
+                  font-family: var(--font-arabic);
+                  font-size: 14px;
+                ">
+              <option value="">اختر المنشأة...</option>
+            </select>
+          </div>
+
+          <!-- Drag and Drop Box -->
+          <input type="file" id="dedicatedFileInput" accept=".xlsx" data-max-bytes="__XLSX_MAX_FILE_BYTES__" hidden
+            onchange="handleDedicatedFileSelect(this)" />
+          <button type="button" id="dedicatedDropZone" class="dropzone-box"
+            onclick="document.getElementById('dedicatedFileInput').click()">
+            <span class="dropzone-icon" aria-hidden="true">
+              <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+            </span>
+            <span>اختر ملف Excel أو اسحبه هنا</span>
+          </button>
+
+          <!-- Selected File Card (hidden by default) -->
+          <div id="dedicatedFileCard" class="file-selected-card" style="display: none">
+            <div style="display: flex; align-items: center; gap: 12px">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="var(--color-phosphor-green)"
+                stroke-width="2">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="16" y1="13" x2="8" y2="13"></line>
+                <line x1="16" y1="17" x2="8" y2="17"></line>
+              </svg>
+              <div>
+                <div id="dedicatedFileName" style="
+                      font-weight: 600;
+                      font-size: 14px;
+                      color: var(--color-snow);
+                    ">
+                  —
+                </div>
+                <div id="dedicatedFileSize" style="
+                      font-size: 12px;
+                      color: var(--color-silver-mist);
+                      margin-top: 2px;
+                    ">
+                  —
+                </div>
+              </div>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="clearDedicatedFile()"
+              style="color: var(--color-coral)">
+              إلغاء الملف
+            </button>
+          </div>
+
+          <!-- Action Button -->
+          <div style="margin-top: 20px">
+            <button id="startDryRunBtn" class="btn btn-primary" onclick="startDedicatedDryRun()" style="
+                  width: 100%;
+                  height: 46px;
+                  font-size: 15px;
+                  justify-content: center;
+                " disabled>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polygon points="10 8 16 12 10 16 10 8"></polygon>
+              </svg>
+              <span>بدء الفحص الأولي الآمن</span>
+            </button>
+          </div>
+          <div id="dedicatedUploadStatus" role="status" style="
+                font-size: 13px;
+                text-align: center;
+                margin-top: 10px;
+                color: var(--color-silver-mist);
+              "></div>
+
+          <!-- Moxen Faena: 3-Piece Processing Panel & Live Stopwatch -->
+          <div id="moxenFaenaPanel" class="fa-agente" style="display: none; border: 1px solid var(--rule); border-radius: 12px; margin-top: 14px; background: var(--paper-2); overflow: hidden;">
+            <div class="fa-cima" style="display: flex; align-items: center; justify-content: space-between; padding: 10px 14px; background: var(--paper-2); border-bottom: 1px solid var(--rule);">
+              <div style="display: flex; align-items: center; gap: 8px;">
+                <svg class="fa-giro" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--color-phosphor-green)" stroke-width="2.5">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"></path>
+                </svg>
+                <span id="faenaTaskTitle" style="font-weight: 700; font-size: 13px; color: var(--color-snow);">جاري تدقيق وفحص ملف Excel عبر الوكلاء...</span>
+              </div>
+              <span id="faenaStopwatch" class="fa-h-reloj">0.0 ث</span>
+            </div>
+            <div class="fa-medio" id="faenaBody" style="padding: 12px 14px; background: var(--paper-1);">
+              <div style="display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--color-silver-mist);">
+                <div id="faenaStepSec" style="display: flex; align-items: center; gap: 8px;">
+                  <span style="color: var(--color-phosphor-green);">✓</span>
+                  <span>1. فحص السلامة وتطهير الماكرو والامتداد الآمن</span>
+                </div>
+                <div id="faenaStepMap" style="display: flex; align-items: center; gap: 8px;">
+                  <span style="color: var(--color-phosphor-green);">✓</span>
+                  <span>2. استخراج وتعيين الأعمدة مع حقول Odoo HR</span>
+                </div>
+                <div id="faenaStepLaw" style="display: flex; align-items: center; gap: 8px;">
+                  <span style="color: var(--color-sky-blue);">⏳</span>
+                  <span>3. تدقيق الرواتب واشتراطات نظام العمل السعودي والتأمينات</span>
+                </div>
+                <div id="faenaStepDup" style="display: flex; align-items: center; gap: 8px;">
+                  <span style="color: var(--color-smoke);">○</span>
+                  <span>4. فحص التكرارات وتحضير سجل الاعتماد البشري</span>
+                </div>
+              </div>
+            </div>
+            <div class="fa-pie" id="faenaFooter" style="display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; background: var(--paper-2); border-top: 1px solid var(--rule); font-size: 11.5px; color: var(--color-smoke);">
+              <span id="faenaStatusSummary">محرك الفحص النشط: فاحص + مدقق + حارس</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Card 2: Results & Direct Governance -->
+        <div class="panel-card" id="dedicatedResultsPanel">
+          <div class="panel-header">
+            <div class="panel-title">2. تقرير الفحص</div>
+            <span id="dedicatedOpBadge" class="badge badge-neutral">بانتظار الملف</span>
+          </div>
+
+          <!-- Empty State -->
+          <div id="dedicatedResultsEmpty" style="
+                padding: 40px 20px;
+                text-align: center;
+                color: var(--color-silver-mist);
+              ">
+            <div style="margin-bottom: 12px; opacity: 0.4">
+              <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="11" cy="11" r="8"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+              </svg>
+            </div>
+            <div id="dedicatedResultsTitle" style="
+                  font-weight: 600;
+                  font-size: 15px;
+                  color: var(--color-snow);
+                  margin-bottom: 6px;
+                ">
+              اختر منشأة وملفًا لبدء الفحص
+            </div>
+            <div style="
+                  font-size: 13px;
+                  max-width: 380px;
+                  margin: 0 auto;
+                  line-height: 1.6;
+                ">
+              يعرض التقرير الصفوف المقبولة والمرفوضة وأسباب الرفض.
+            </div>
+          </div>
+
+          <!-- Completed Results (hidden by default) -->
+          <div id="dedicatedResultsContent" style="display: none">
+            <div id="dedicatedResultAlert" class="alert" style="
+                  padding: 14px;
+                  border-radius: var(--radius-inputs);
+                  margin-bottom: 16px;
+                  background: rgba(var(--ok-rgb),0.1);
+                  border: 1px solid var(--color-phosphor-green);
+                  color: var(--color-snow);
+                ">
+              <div id="dedicatedResultMsg" style="font-weight: 600; font-size: 14px"></div>
+              <div id="dedicatedTemplateDetected" style="
+                    font-size: 12px;
+                    color: var(--color-silver-mist);
+                    margin-top: 4px;
+                  "></div>
+            </div>
+
+            <!-- Metric Strip -->
+            <div class="results-metric-strip">
+              <div class="metric-box">
+                <div style="font-size: 12px; color: var(--color-silver-mist)">
+                  إجمالي الصفوف
+                </div>
+                <div id="metricTotalRows" class="metric-box-val" style="color: var(--color-snow)">
+                  0
+                </div>
+              </div>
+              <div class="metric-box">
+                <div style="font-size: 12px; color: var(--color-phosphor-green)">
+                  الصفوف المقبولة
+                </div>
+                <div id="metricAcceptedRows" class="metric-box-val" style="color: var(--color-phosphor-green)">
+                  0
+                </div>
+              </div>
+              <div class="metric-box">
+                <div style="font-size: 12px; color: var(--color-coral)">
+                  الصفوف المرفوضة
+                </div>
+                <div id="metricRejectedRows" class="metric-box-val" style="color: var(--color-coral)">
+                  0
+                </div>
+              </div>
+            </div>
+
+            <!-- Drawer Trigger Button -->
+            <div style="margin: 16px 0">
+              <button id="viewRejectionDetailsBtn" class="btn btn-secondary" onclick="openDedicatedRejectionDrawer()"
+                style="width: 100%; justify-content: center">
+                عرض تفاصيل الصفوف
+              </button>
+            </div>
+
+            <!-- Approval & Execution Area -->
+            <div style="
+                  border-top: 1px solid var(--color-charcoal);
+                  padding-top: 16px;
+                  margin-top: 16px;
+                ">
+              <div style="
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    margin-bottom: 10px;
+                    flex-wrap: wrap;
+                    gap: 8px;
+                  ">
+                <div style="
+                      font-size: 13px;
+                      font-weight: 600;
+                      color: var(--color-snow);
+                    ">
+                  القرار التشغيلي (لا كتابة في Odoo دون اعتماد صريح):
+                </div>
+                <div style="
+                      font-size: 11px;
+                      font-weight: 600;
+                      padding: 3px 9px;
+                      border-radius: 6px;
+                      background: rgba(var(--ink-rgb),0.1);
+                      border: 1px solid rgba(var(--ink-rgb),0.25);
+                      color: var(--ink);
+                      display: inline-flex;
+                      align-items: center;
+                      gap: 5px;
+                    ">
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+                    <circle cx="12" cy="12" r="10" />
+                    <polyline points="12 6 12 12 16 14" />
+                  </svg>
+                  <span>صلاحية الاعتماد: 5 دقائق</span>
+                </div>
+              </div>
+              <div style="
+                    display: grid;
+                    grid-template-columns: 1fr 1fr;
+                    gap: 12px;
+                  ">
+                <button id="dedicatedApproveBtn" class="btn btn-primary" onclick="handleDedicatedApprove()" style="
+                      justify-content: center;
+                      background: var(--color-phosphor-green);
+                      color: var(--color-obsidian);
+                      font-weight: 700;
+                    ">
+                  اعتماد وتنفيذ في Odoo
+                </button>
+                <button id="dedicatedCancelBtn" class="btn btn-secondary" onclick="handleDedicatedCancel()"
+                  style="justify-content: center; color: var(--color-coral)">
+                  إلغاء العملية
+                </button>
+              </div>
+              <div id="dedicatedExecutionResult" style="display: none"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <!-- ==================== VIEW 2: العمليات (Operations) ==================== -->
+    <section id="view-services" class="view-section" role="tabpanel" aria-labelledby="tab-services">
+      <div class="panel-card">
+        <h2 class="panel-title">خدمات الموارد البشرية</h2>
+        <p class="settings-help">تعرض الخدمات البيانات المتاحة لحساب Odoo المتصل.</p>
+        <div class="hr-service-fields">
+          <label>الخدمة<select id="hrDomain"></select></label>
+          <label>الإجراء<select id="hrAction"></select></label>
+        </div>
+        <form id="hrServiceForm">
+          <div class="hr-service-fields" id="hrInputs"></div>
+          <button class="btn btn-primary" type="submit" id="hrRun">عرض</button>
+        </form>
+        <p id="hrNotice" role="status"></p>
+        <div id="hrResult"></div>
+        <form id="hrApproval" hidden>
+          <div class="hr-service-fields" id="hrApprovalInputs"></div>
+          <button class="btn btn-primary" type="submit">اعتماد وتنفيذ</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="view-operations" class="view-section" role="tabpanel" aria-labelledby="tab-operations">
+      <div class="panel-card">
+        <div class="operations-intro" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+          <div class="operations-title-block">
+            <div class="panel-title" style="font-size: 16px; font-weight: 700;">سجل العمليات التشغيلية</div>
+          </div>
+          <button id="opsRefreshBtn" class="btn btn-sm btn-secondary ops-refresh-btn"
+            onclick="refreshOperationsList(this)" title="تحديث قائمة العمليات الآن" style="border-radius: 2px;">
+            <svg id="opsRefreshIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+              style="width: 13px; height: 13px">
+              <polyline points="23 4 23 10 17 10"></polyline>
+              <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+            </svg>
+            <span>تحديث</span>
+          </button>
+        </div>
+
+        <!-- Moxen Mirador: Search & Real Status Filters -->
+        <div class="moxen-mirador-bar" style="display: flex; justify-content: flex-start; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; padding: 6px 10px; background: var(--bg-card); border-radius: 2px; border: 1px solid var(--border-color);">
+          <input type="text" id="opsSearchInput" class="form-input" placeholder="🔍 بحث في العمليات..." oninput="handleOpsSearch(this.value)" style="min-width: 220px; max-width: 320px; padding: 5px 10px; font-size: 12px; border-radius: 2px;" />
+          <button class="mi-chip is-active" id="miViewAllOps" onclick="applyMoxenMiradorView('all', this)">الكل</button>
+          <button class="mi-chip" id="miViewSuccessOps" onclick="applyMoxenMiradorView('completed', this)">مكتملة</button>
+          <button class="mi-chip" id="miViewPendingOps" onclick="applyMoxenMiradorView('pending', this)">قيد الانتظار</button>
+          <button class="mi-chip" id="miViewCriticalOps" onclick="applyMoxenMiradorView('critical', this)">ملغاة / مرفوضة</button>
+        </div>
+
+        <div class="operations-table-wrap" style="position: relative;" tabindex="0" aria-label="سجل العمليات التشغيلية">
+          <!-- Laser Guide Line with Live Measurement Badge -->
+          <div class="pi-guia" id="operationsTableGuia"><div class="pi-medida">120px</div></div>
+          <table class="data-table" id="operationsTable">
+            <thead>
+              <tr>
+                <th style="position: relative;">معرف العملية<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">نوع العملية<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">المستخدم / الطالب<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">المنشأة<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">الوكيل المسؤول<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">الحالة<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">تاريخ البدء<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                <th style="position: relative;">إجراءات<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+              </tr>
+            </thead>
+            <tbody id="operationsTableBody">
+              <tr>
+                <td colspan="8" style="
+                      text-align: center;
+                      color: var(--color-smoke);
+                      padding: 30px;
+                    ">
+                  جاري تحميل العمليات...
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Operations Server-Side Pagination Controls -->
+        <div id="opsPaginationControls" class="table-pagination-bar">
+          <div class="pagination-info" id="opsPaginationInfo">
+            الصفحة 1 (إجمالي 0 عملية)
+          </div>
+          <div class="pagination-nav-group">
+            <button id="opsPrevBtn" class="btn btn-sm btn-secondary" onclick="changeOpsPage(-1)" disabled>
+              السابق
+            </button>
+            <nav id="opsNumberedPages" class="pagination-numbered-pages" aria-label="صفحات العمليات التشغيلية">
+              <span id="opsPageBadge" class="page-number is-current">1</span>
+            </nav>
+            <button id="opsNextBtn" class="btn btn-sm btn-secondary" onclick="changeOpsPage(1)">
+              التالي
+            </button>
+          </div>
+          <label class="page-size-label">لكل صفحة
+            <select id="opsPageSize" onchange="
+                  opsLimit = Number(this.value);
+                  opsPage = 1;
+                  loadOperationsList();
+                ">
+              <option value="10">10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+              <option value="100">100</option>
+            </select></label>
+        </div>
+      </div>
+
+      <!-- ==================== COMPANIES CENSUS EDITORIAL DIAGRAM (diagram-design) ==================== -->
+      <div id="censusDiagramCard" hidden class="panel-card" style="margin-top: var(--space-6)">
+        <div class="panel-header" style="
+              margin-bottom: var(--space-4);
+              display: flex;
+              justify-content: space-between;
+              align-items: center;
+              flex-wrap: wrap;
+              gap: 12px;
+            ">
+          <div>
+            <div class="panel-title" style="display: flex; align-items: center; gap: var(--space-2)">
+              <span>المخطط الهيكلي وتعداد المنشآت النشطة</span>
+            </div>
+            <div style="
+                  font-size: 13px;
+                  color: var(--color-silver-mist);
+                  margin-top: 4px;
+                ">
+              توزيع القوى العاملة والحصص الموثقة على المنشآت المسجلة في خادم
+              Odoo (سجل إحصائي تحريري دقيق)
+            </div>
+          </div>
+          <span id="companiesOverviewBadge" class="badge badge-neutral" style="font-size: 12px; padding: 4px 10px">جاري الفحص...</span>
+        </div>
+
+        <div style="
+              background: rgba(var(--paper-rgb),0.9);
+              border: 1px solid var(--color-charcoal);
+              border-radius: var(--radius-lg);
+              padding: 18px;
+              overflow-x: auto;
+            ">
+          <!-- Table Header -->
+          <div style="
+                display: grid;
+                grid-template-columns: 70px 2fr 1.5fr 110px;
+                gap: 16px;
+                padding: 10px 16px;
+                background: rgba(var(--ink-rgb),0.02);
+                border-radius: 6px;
+                font-size: 12px;
+                font-weight: 700;
+                color: var(--color-silver-mist);
+                border-bottom: 1px solid var(--color-charcoal);
+                min-width: 640px;
+              ">
+            <div style="text-align: center"># / المعرف</div>
+            <div>اسم المنشأة / الفرع</div>
+            <div>المقياس البصري للقوة العاملة</div>
+            <div style="text-align: center">التعداد الموثق</div>
+          </div>
+
+          <!-- Dynamic Rows List -->
+          <div id="companiesOverviewList" style="
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-top: 8px;
+                min-width: 640px;
+              ">
+            <div style="text-align: center; padding: 30px; color: var(--color-silver-mist); font-size: 13px;">
+              جاري فحص واسترجاع المنشآت المصرح بها من Odoo...
+            </div>
+          </div>
+
+          <!-- Diagram Footer Legend -->
+          <div style="
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-top: 16px;
+                padding-top: 14px;
+                border-top: 1px solid var(--color-charcoal);
+                font-size: 12px;
+                color: var(--color-silver-mist);
+                flex-wrap: wrap;
+                gap: 10px;
+              ">
+            <div style="display: flex; align-items: center; gap: 16px">
+              <div style="display: flex; align-items: center; gap: 6px">
+                <span style="
+                      width: 8px;
+                      height: 8px;
+                      border-radius: 50%;
+                      background: var(--color-phosphor-green);
+                    "></span>
+                <span>منشأة نشطة وبها موظفون</span>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px">
+                <span style="
+                      width: 8px;
+                      height: 8px;
+                      border-radius: 50%;
+                      background: var(--color-smoke);
+                    "></span>
+                <span>منشأة بدون موظفين مسجلين</span>
+              </div>
+            </div>
+            <div class="mono" style="
+                  font-size: 12px;
+                  color: var(--color-silver-mist);
+                  font-weight: 700;
+                ">
+              الإجمالي: 5 منشآت • 1 موظف موثق
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: الوكلاء (Agents Directory) ==================== -->
+    <section id="view-agents" class="view-section" role="tabpanel" aria-labelledby="tab-agents">
+      <div class="panel-card" style="margin-bottom: 20px">
+        <div class="panel-header" style="margin-bottom: 8px;">
+          <div>
+            <h2 class="panel-title" style="font-size: 17px; font-weight: 700;">
+              دليل الوكلاء
+            </h2>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
+            <a href="/hq" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary" style="display: inline-flex; align-items: center; gap: 6px; padding: 7px 14px; text-decoration: none;" title="محاكاة مقر الوكلاء التفاعلي">
+              <span>مقر الوكلاء</span>
+            </a>
+            <button type="button" class="btn btn-sm btn-subtle" onclick="loadAgentsOverview()" style="display: inline-flex; align-items: center; gap: 5px;" title="تحديث الحالة اللحظية لجميع الوكلاء">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" width="13" height="13">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span>تحديث الحالة</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="agents-grid" id="agentsFullGrid">
+        <!-- Rendered via JavaScript -->
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 4: سجل والتقارير (Integrated Sijil Audit) ==================== -->
+    <section id="view-sijil" class="view-section" role="tabpanel" aria-labelledby="tab-sijil">
+      <!-- Sijil Portal Header & Overview -->
+      <div class="panel-card" style="margin-bottom: var(--space-5)">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title" style="font-size: 17px; font-weight: 700;">
+              سجل الحوكمة والتدقيق الشامل
+            </h2>
+          </div>
+          <span class="badge badge-success">الدفتر اللاتراجعي نشط</span>
+        </div>
+      </div>
+
+      <!-- Sijil Governance Metrics -->
+      <div class="metrics-grid">
+        <div class="metric-card">
+          <span class="metric-title">نسبة التحقق الراجع المستقل</span>
+          <span class="metric-value" id="metricReadbackRate" style="color: var(--color-phosphor-green)">—</span>
+          <span class="metric-hint">تأكيد مستقل بعد التنفيذ</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-title">رموز الاعتماد المسجلة</span>
+          <span class="metric-value" id="metricApprovals" style="color: var(--color-iris-glow)">—</span>
+          <span class="metric-hint">رموز الاعتماد المشروطة</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-title">محاولات الحذف المحبطة</span>
+          <span class="metric-value" id="metricBlockedDeletions" style="color: var(--color-coral)">—</span>
+          <span class="metric-hint">حماية التكامل المرجعي</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-title">إجمالي أحداث التدقيق</span>
+          <span class="metric-value" id="metricAuditEvents">—</span>
+          <span class="metric-hint">الأحداث الموثقة في دفتر الحوكمة</span>
+        </div>
+      </div>
+
+      <!-- Sijil Search & Export -->
+      <div class="panel-card">
+        <div class="panel-header">
+          <div class="panel-title">
+            البحث وتقارير التدقيق
+          </div>
+          <div style="display: flex; gap: 8px">
+            <button class="btn btn-sm btn-secondary" onclick="downloadAuditReport('/api/sijil/report/html', 'sijil.html')">تقرير HTML</button>
+            <button class="btn btn-sm btn-iris" onclick="exportFullSijilPdf()">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" style="width: 14px; height: 14px">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="16" y1="13" x2="8" y2="13"></line>
+                <line x1="16" y1="17" x2="8" y2="17"></line>
+                <polyline points="10 9 9 9 8 9"></polyline>
+              </svg>
+              <span>تقرير PDF</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="search-bar-box">
+          <input type="text" id="sijilSearchInput" class="search-input"
+            placeholder="ابحث برقم الخطة (plan_id)، معرف العملية (OP-...)، أو اسم الموظف..."
+            oninput="currentSijilSearch = this.value; if (typeof filterSijilTable === 'function') filterSijilTable();"
+            onkeydown="if (event.key === 'Enter') executeSijilSearch();" />
+          <button class="btn btn-primary" onclick="executeSijilSearch()">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" style="width: 14px; height: 14px">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span>بحث فوري</span>
+          </button>
+        </div>
+
+        <!-- Sijil Search Result Area -->
+        <div id="sijilSearchResultBox" style="display: none; margin-bottom: 24px"></div>
+
+        <!-- Recent Audit Log Table with Moxen Pilar Controls -->
+        <div style="margin-top: 10px">
+          <!-- High-Value Auditor Filters Bar for Sijil -->
+          <div class="sijil-filter-toolbar" style="display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; padding: 10px 12px; background: var(--bg-card, var(--paper-2)); border: 1px solid var(--border-color, var(--rule)); border-radius: 2px;">
+            <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
+              <span style="font-size: 11.5px; color: var(--color-silver-mist); font-weight: 600;">المجال والنوع:</span>
+              <button class="mi-chip is-active" id="sijilDomainAll" onclick="applySijilDomainFilter('all', this)">الكل</button>
+              <button class="mi-chip" id="sijilDomainEmp" onclick="applySijilDomainFilter('employees', this)">الموظفون</button>
+              <button class="mi-chip" id="sijilDomainContracts" onclick="applySijilDomainFilter('contracts_payroll', this)">العقود والرواتب</button>
+              <button class="mi-chip" id="sijilDomainLeaves" onclick="applySijilDomainFilter('leaves_attendance', this)">الإجازات والحضور</button>
+              <button class="mi-chip" id="sijilDomainDisc" onclick="applySijilDomainFilter('disciplinary_letters', this)">الجزاءات والخطابات</button>
+              <button class="mi-chip" id="sijilDomainDel" onclick="applySijilDomainFilter('deletions_security', this)">عمليات الحذف والأمان</button>
+            </div>
+            <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding-top: 6px; border-top: 1px dashed var(--rule);">
+              <span style="font-size: 11.5px; color: var(--color-silver-mist); font-weight: 600;">حالة التحقق:</span>
+              <button class="mi-chip is-active" id="sijilStatusAll" onclick="applySijilStatusFilter('all', this)">الكل</button>
+              <button class="mi-chip" id="sijilStatusVerified" onclick="applySijilStatusFilter('verified', this)">معتمد ومطابق</button>
+              <button class="mi-chip" id="sijilStatusReview" onclick="applySijilStatusFilter('review', this)">يتطلب مراجعة / مرفوض</button>
+            </div>
+          </div>
+          <div class="operations-table-wrap" style="position: relative;" tabindex="0" aria-label="أحدث قيود التدقيق الموثقة في سجل">
+            <div class="pi-guia" id="sijilTableGuia"><div class="pi-medida">120px</div></div>
+            <table class="data-table" id="sijilTable">
+              <thead>
+                <tr>
+                  <th style="position: relative;">معرف السجل<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">المجال<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">الإجراء المتخذ<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">الهدف<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">التحقق الراجع<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">التوقيت<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                  <th style="position: relative;">إجراءات<span class="pi-borde" title="اسحب لتعديل العرض / نقر مزدوج للملاءمة"></span></th>
+                </tr>
+              </thead>
+              <tbody id="sijilRecentTableBody">
+                <tr>
+                  <td colspan="7" style="
+                        text-align: center;
+                        color: var(--color-smoke);
+                        padding: 30px;
+                      ">
+                    جاري تحميل سجلات التدقيق...
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- Sijil Server-Side Pagination Controls -->
+          <div id="sijilPaginationControls" class="table-pagination-bar">
+            <div class="pagination-info" id="sijilPaginationInfo">
+              الصفحة 1 (إجمالي 0 سجل)
+            </div>
+            <div class="pagination-nav-group">
+              <button id="sijilPrevBtn" class="btn btn-sm btn-secondary" onclick="changeSijilPage(-1)" disabled>
+                السابق
+              </button>
+              <nav id="sijilNumberedPages" class="pagination-numbered-pages" aria-label="صفحات سجلات التدقيق">
+                <span id="sijilPageBadge" class="page-number is-current">1</span>
+              </nav>
+              <button id="sijilNextBtn" class="btn btn-sm btn-secondary" onclick="changeSijilPage(1)">
+                التالي
+              </button>
+            </div>
+            <label class="page-size-label">لكل صفحة
+              <select id="sijilPageSize" onchange="
+                    sijilLimit = Number(this.value);
+                    sijilPage = 1;
+                    loadRecentAuditMetrics();
+                  ">
+                <option value="10">10</option>
+                <option value="20">20</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select></label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section id="view-settings" class="view-section" role="tabpanel" aria-labelledby="tab-settings">
+      <div class="settings-container">
+        <!-- 1. إعدادات المنظومة وبيئة التشغيل المسموح بها -->
+        <div class="panel-card settings-card">
+          <div class="settings-card-header">
+            <div class="settings-card-title">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+                <line x1="8" y1="21" x2="16" y2="21"></line>
+                <line x1="12" y1="17" x2="12" y2="21"></line>
+              </svg>
+              <span>اتصال Odoo وإعدادات الجلسة</span>
+            </div>
+            <a class="btn btn-sm btn-secondary" href="/guide" target="_blank" rel="noopener">دليل الاستخدام</a>
+          </div>
+
+          <!-- Lockdown Warning Inside Settings -->
+          <div id="settingsLockdownAlertBox" style="
+                display: none;
+                background: rgba(var(--bad-rgb),0.12);
+                border: 1px solid var(--color-coral);
+                border-radius: 2px;
+                padding: 14px 16px;
+                margin-bottom: 16px;
+              ">
+            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px;">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="var(--color-coral)" stroke-width="2">
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+                <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+              </svg>
+              <span style="font-weight: 600; color: var(--bad); font-size: 14px">المنظومة في وضع الأمان المقيد</span>
+            </div>
+            <p style="margin: 0; color: var(--ink-2); font-size: 12.5px;">
+              يلزم إدخال بيانات خادم Odoo ومفتاح API والتحقق من الاتصال لفتح كافة أقسام المنظومة.
+            </p>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 18px">
+            <div class="settings-info-box system-connection-summary" id="systemSettingsInfoBox">
+              <div>
+                <strong id="settingsOdooStatus" class="system-connection-state" role="status">جارٍ فحص اتصال Odoo…</strong>
+                <p id="settingsOdooDetail" class="settings-help">ستظهر قاعدة البيانات والشركات المتاحة بعد الفحص.</p>
+              </div>
+              <a class="btn btn-sm btn-secondary" href="#settingsUrl">بيانات الاتصال</a>
+            </div>
+
+            <div class="settings-block">
+              <div class="settings-block-title">
+                عرض الواجهة
+              </div>
+              <label style="
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 10px;
+                    cursor: pointer;
+                    font-size: 13px;
+                    color: var(--ink-2);
+                  ">
+                <input type="checkbox" id="reduceMotionToggle" onchange="toggleReduceMotion(this.checked)" style="
+                      width: 16px;
+                      height: 16px;
+                      accent-color: var(--accent);
+                    " />
+                <span>تقليل الحركة</span>
+              </label>
+            </div>
+
+            <div class="settings-block">
+              <div class="settings-block-title">
+                رمز المشغّل
+              </div>
+              <p class="settings-help" style="margin: 0 0 8px 0; font-size: 12.5px; color: var(--ink-2);">
+                يُستخدم هذا الرمز لفتح سجل التدقيق واعتماد العمليات المحمية.
+              </p>
+              <div class="operator-token-row">
+                <input id="settingsOperatorTokenInput" aria-label="رمز المشغّل" type="password" dir="ltr"
+                  class="settings-input mono" placeholder="ألصق رمز المشغّل" autocomplete="off" />
+                <div class="operator-token-actions">
+                  <button type="button" class="btn btn-primary" onclick="saveOperatorTokenFromSettings()">حفظ الرمز</button>
+                  <button type="button" class="btn btn-secondary" onclick="clearOperatorTokenFromSettings()">مسح</button>
+                </div>
+              </div>
+              <div id="settingsOperatorTokenStatus" class="settings-help" style="margin-top: 4px; font-size: 12px;"></div>
+            </div>
+
+            <div class="settings-block">
+              <div class="settings-block-title">بيانات اتصال Odoo</div>
+              <form class="connection-form" onsubmit="saveConnectionSettings(event)">
+                <label>رابط خادم Odoo<input id="settingsUrl" type="url" dir="ltr" required
+                    placeholder="https://your-instance.odoo.com" onblur="normalizeInputUrl(this)" /></label>
+                <label>اسم قاعدة البيانات<input id="settingsDb" dir="ltr" required autocomplete="off"
+                    placeholder="مثال: edu-training1555" /></label>
+                <label>البريد الإلكتروني لحساب Odoo<input id="settingsUsername" dir="ltr" required
+                    autocomplete="username" placeholder="your-email@company.com" /></label>
+                <label>مفتاح API من Odoo<input id="settingsApiKey" type="password" dir="ltr"
+                    required autocomplete="new-password" placeholder="ألصق مفتاح API هنا" /></label>
+                <div class="connection-actions">
+                  <button id="saveConnectionBtn" class="btn btn-primary" type="submit">
+                    فحص الاتصال وحفظه
+                  </button>
+                  <button class="btn btn-secondary" type="button" onclick="loadSystemStatus(true)">
+                    تحديث الشركات
+                  </button>
+                  <button class="btn btn-secondary" type="button" onclick="clearAndResetConnection()" style="
+                        background: rgba(var(--bad-rgb),0.1);
+                        color: var(--bad);
+                        border: 1px solid rgba(var(--bad-rgb),0.3);
+                        font-weight: 500;
+                      ">
+                    إزالة بيانات الاتصال
+                  </button>
+                </div>
+                <div id="settingsConnectionMessage" role="status" class="settings-help"></div>
+                <div id="settingsSelectedCompany" class="settings-help"></div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <section class="panel-card settings-card capability-panel" id="capabilities-panel" aria-labelledby="capabilities-title">
+          <div class="settings-card-header capability-heading">
+            <div>
+              <h2 id="capabilities-title">قدرات القراءة في Odoo</h2>
+              <p class="settings-help">أدوات القراءة والخرائط المثبتة للمنشأة المختارة.</p>
+            </div>
+            <button id="capabilities-refresh" class="btn btn-sm btn-secondary" type="button">فحص القدرات</button>
+          </div>
+          <p id="capabilities-status" class="settings-help capability-message" role="status">افحص الاتصال لعرض القدرات المتاحة.</p>
+          <ul id="capabilities-list" class="capability-list" hidden></ul>
+          <details class="capability-proposal" id="capabilities-proposal">
+            <summary>فحص خريطة مقترحة</summary>
+            <p class="settings-help">يُظهر الفحص الدليل اللازم للمراجعة. الاعتماد والنشر متاحان فقط عبر سجل النشر المحمي.</p>
+            <form id="capabilities-proposal-form" class="capability-form">
+              <label>النموذج المخصص<input name="model" class="settings-input" dir="ltr" required
+                maxlength="64" pattern="x_[a-z][a-z0-9_]{0,61}" placeholder="x_…"></label>
+              <label>حقل الاسم<select name="label_field" class="settings-select" dir="ltr">
+                <option value="name">name</option><option value="x_name">x_name</option>
+                <option value="x_studio_name">x_studio_name</option>
+              </select></label>
+              <button class="btn btn-sm btn-secondary" type="submit">فحص المخطط</button>
+            </form>
+            <p class="settings-help capability-message" id="capabilities-proposal-status" role="status"></p>
+            <details id="capabilities-evidence" hidden>
+              <summary>دليل المراجعة</summary>
+              <pre id="capabilities-evidence-text" dir="ltr"></pre>
+            </details>
+          </details>
+        </section>
+
+        <!-- 2. AI ENGINE & PROVIDERS SETTINGS -->
+        <div class="panel-card settings-card">
+          <div class="settings-card-header">
+            <div class="settings-card-title">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06-.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+              <span>محرك الذكاء الاصطناعي والمشغلات</span>
+            </div>
+            <div id="llmEffectiveBadge" class="badge badge-success" style="font-size: 11.5px; padding: 4px 10px;">
+              جاري الفحص...
+            </div>
+          </div>
+
+          <form id="llmSettingsForm" onsubmit="saveLlmSettings(event)"
+            style="display: flex; flex-direction: column; gap: 18px">
+            <!-- 2. تحديد المشغل النشط (محلي أم سحابي) -->
+            <div id="activeProviderContainer" style="
+                  background: var(--paper-1);
+                  border: 1px solid var(--rule, rgba(148, 163, 184, 0.12));
+                  border-radius: 2px;
+                  padding: 12px 14px;
+                ">
+              <div style="
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    margin-bottom: 8px;
+                  ">
+                <span style="
+                      font-size: 13px;
+                      font-weight: 600;
+                      color: var(--ink);
+                    ">المحرك الأساسي</span>
+              </div>
+              <div style="display: flex; gap: 10px">
+                <button type="button" id="btnSelectCloud" class="settings-choice" aria-pressed="false" onclick="setActiveProvider('cloud')">
+                  المشغل السحابي
+                </button>
+                <button type="button" id="btnSelectLocal" class="settings-choice" aria-pressed="true" onclick="setActiveProvider('local')">
+                  المحرك المحلي (Ollama)
+                </button>
+              </div>
+              <input type="hidden" id="llmActiveProvider" value="local" />
+              <label class="llm-fallback-option">
+                <input id="llmAllowFallback" type="checkbox" checked />
+                استخدام المحرك الآخر تلقائيًا عند تعذّر استجابة المحرك الأساسي
+              </label>
+            </div>
+
+            <!-- 3. قسم الذكاء الاصطناعي السحابي (Cloud AI Provider) -->
+            <div id="cloudSettingsSection" style="
+                  border: 1px solid var(--rule, rgba(148, 163, 184, 0.12));
+                  border-radius: 2px;
+                  padding: 16px;
+                  background: var(--paper-1);
+                  display: none;
+                ">
+              <div style="
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    margin-bottom: 12px;
+                  ">
+                <span style="
+                      font-size: 14px;
+                      font-weight: 600;
+                      color: var(--ink);
+                    ">إعدادات المشغل السحابي ومفتاح الربط</span>
+                <div id="cloudStatusBadge" class="badge" style="background: rgba(var(--ink-rgb),0.06); font-size: 11px">
+                  غير مهيأ
+                </div>
+              </div>
+
+              <div style="display: flex; flex-direction: column; gap: 12px">
+                <div class="settings-grid-2">
+                  <div>
+                    <label style="
+                          font-size: 12px;
+                          color: var(--ink-2);
+                          display: block;
+                          margin-bottom: 6px;
+                        ">مزود الخدمة:</label>
+                    <select id="cloudPresetSelector" onchange="handleCloudPresetChange(this.value)" class="settings-select">
+                      <option value="gemini">Google Gemini</option>
+                      <option value="claude">Anthropic Claude</option>
+                      <option value="openrouter" selected>OpenRouter</option>
+                      <option value="openai">OpenAI</option>
+                      <option value="deepseek">DeepSeek</option>
+                      <option value="groq">Groq</option>
+                      <option value="mistral">Mistral AI</option>
+                      <option value="together">Together AI</option>
+                      <option value="perplexity">Perplexity AI</option>
+                      <option value="custom">مشغل مخصص (Custom Provider)</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
+                      <label style="font-size: 12px; color: var(--ink-2); display: block;">اسم النموذج:</label>
+                      <span style="font-size: 11px; color: var(--muted);">أدخل الاسم أو اختر مقترحاً</span>
+                    </div>
+                    <input id="cloudModelInput" type="text" dir="ltr" list="cloudModelDatalist" class="settings-input mono"
+                      placeholder="اسم النموذج لدى المزود" />
+                    <datalist id="cloudModelDatalist"></datalist>
+                    <!-- Quick-Pick Pills for Flagship & Fast Models -->
+                    <div id="cloudModelQuickPills" style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;">
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <label style="
+                        font-size: 12px;
+                        color: var(--ink-2);
+                        display: block;
+                        margin-bottom: 6px;
+                      ">الرابط الأساسي للمشغل (Base URL):</label>
+                  <input id="cloudBaseUrlInput" type="url" dir="ltr" class="settings-input mono"
+                    placeholder="https://openrouter.ai/api/v1 أو رابط وسيط" />
+                </div>
+
+                <div>
+                  <div style="
+                        display: flex;
+                        justify-content: space-between;
+                        align-items: center;
+                        margin-bottom: 6px;
+                      ">
+                    <label style="font-size: 12px; color: var(--ink-2)">مفتاح الوصول (API Key):</label>
+                    <div style="display: flex; gap: 8px; align-items: center">
+                      <a id="getApiKeyHelpLink" href="https://openrouter.ai/keys" target="_blank"
+                        rel="noopener noreferrer" style="
+                            font-size: 11.5px;
+                            color: var(--ink);
+                            text-decoration: underline;
+                          ">
+                        مفتاح API ↗
+                      </a>
+                      <span id="cloudKeySavedIndicator" style="
+                            font-size: 11.5px;
+                            color: var(--ok);
+                            display: none;
+                          ">تم الحفظ مسبقاً</span>
+                    </div>
+                  </div>
+                  <div style="
+                        position: relative;
+                        display: flex;
+                        align-items: center;
+                      ">
+                    <input id="cloudApiKeyInput" type="password" dir="ltr" autocomplete="new-password" class="settings-input mono"
+                      placeholder="ألصق مفتاح API هنا" style="padding-left: 36px;" />
+                    <button type="button" onclick="toggleApiKeyVisibility()" style="
+                          position: absolute;
+                          left: 8px;
+                          background: none;
+                          border: none;
+                          cursor: pointer;
+                          color: var(--muted);
+                          display: flex;
+                          align-items: center;
+                        " title="إظهار/إخفاء المفتاح">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                        <circle cx="12" cy="12" r="3"></circle>
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                <div style="display: flex; justify-content: flex-end">
+                  <button type="button" id="btnTestCloud" class="btn btn-secondary btn-sm" onclick="testLlmConnection('cloud')">
+                    فحص واختبار الاتصال
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. قسم المحرك المحلي (Local Ollama) -->
+            <div id="localSettingsSection" style="
+                  border: 1px solid var(--rule, rgba(148, 163, 184, 0.12));
+                  border-radius: 2px;
+                  padding: 16px;
+                  background: var(--paper-1);
+                  display: none;
+                ">
+              <div style="
+                    display: flex;
+                    justify-content: space-between;
+                    align-items: center;
+                    margin-bottom: 12px;
+                  ">
+                <span style="
+                      font-size: 14px;
+                      font-weight: 600;
+                      color: var(--ink);
+                    ">إعدادات المحرك المحلي (Ollama / Local Engine)</span>
+                <div id="localStatusBadge" class="badge" style="background: rgba(var(--ink-rgb),0.06); font-size: 11px">
+                  جاري الفحص...
+                </div>
+              </div>
+
+              <div style="display: flex; flex-direction: column; gap: 12px">
+                <div class="settings-grid-2">
+                  <div>
+                    <label style="
+                          font-size: 12px;
+                          color: var(--ink-2);
+                          display: block;
+                          margin-bottom: 6px;
+                        ">رابط خادم Ollama المحلي:</label>
+                    <input id="localBaseUrlInput" type="url" dir="ltr" class="settings-input mono" placeholder="http://localhost:11434/v1" />
+                  </div>
+
+                  <div>
+                    <label style="
+                          font-size: 12px;
+                          color: var(--ink-2);
+                          display: block;
+                          margin-bottom: 6px;
+                        ">اسم النموذج المحلي:</label>
+                    <input id="localModelInput" type="text" dir="ltr" class="settings-input mono" placeholder="qwen3.5:9b" />
+                  </div>
+                </div>
+
+                <div style="
+                      display: flex;
+                      justify-content: flex-end;
+                      gap: 8px;
+                      flex-wrap: wrap;
+                    ">
+                  <button type="button" id="btnStartLocalOllama" class="btn btn-secondary btn-sm" onclick="startLocalOllamaService()">
+                    تشغيل خادم Ollama المحلي
+                  </button>
+                  <button type="button" id="btnTestLocal" class="btn btn-secondary btn-sm" onclick="testLlmConnection('local')">
+                    فحص خادم Ollama المحلي
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- صندوق رسائل الفحص والاختبار -->
+            <div id="llmTestResultBox" style="
+                  display: none;
+                  padding: 12px 14px;
+                  border-radius: 2px;
+                  font-size: 12.5px;
+                  line-height: 1.6;
+                "></div>
+
+            <!-- زر الحفظ النهائي -->
+            <div style="
+                  display: flex;
+                  align-items: center;
+                  justify-content: space-between;
+                  border-top: 1px solid var(--rule, rgba(148, 163, 184, 0.12));
+                  padding-top: 14px;
+                ">
+              <div id="llmSaveStatusMsg" style="font-size: 12.5px"></div>
+              <button id="saveLlmBtn" type="submit" class="btn btn-primary"
+                style="padding: 8px 20px; font-weight: 600; font-size: 13.5px">
+                حفظ وتطبيق إعدادات الذكاء الاصطناعي
+              </button>
+            </div>
+          </form>
+        </div>
+
+        <!-- 3. بطاقة مركز الذاكرة المعرفية للوكلاء (Agent Memory) -->
+        <div class="panel-card settings-card" id="agentMemoryCenterCard">
+          <div class="settings-card-header">
+            <div class="settings-card-title">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <ellipse cx="12" cy="5" rx="9" ry="3"></ellipse>
+                <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path>
+                <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path>
+              </svg>
+              <span>ذاكرة المنظومة (Agent Memory)</span>
+              <span class="badge badge-success" style="font-size: 11px;">SQLite Active</span>
+            </div>
+            <div style="display: flex; gap: 8px; align-items: center;">
+              <button type="button" class="btn btn-sm btn-secondary" onclick="loadMemoryData(true)" title="تحديث بيانات الذاكرة">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
+                </svg>
+                <span>تحديث</span>
+              </button>
+
+            </div>
+          </div>
+
+          <!-- 1. شريط الإحصائيات السريعة للذاكرة -->
+          <div id="memoryQuickStats" class="settings-stat-grid">
+            <!-- يُملأ ديناميكياً عبر JS -->
+          </div>
+
+          <!-- 2. التبويبات المدمجة الثلاثة -->
+          <div class="settings-tabs-bar">
+            <button id="memInlineTabBtnFacts" class="settings-choice memory-tab" aria-pressed="true" onclick="switchMemoryInlineTab('facts')" style="display: inline-flex; align-items: center; gap: 6px;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+              </svg>
+              <span>القواعد الدائمة</span>
+              <span id="memInlineFactsCountBadge" class="badge badge-neutral" style="font-size: 10.5px;">0</span>
+            </button>
+            <button id="memInlineTabBtnEpisodes" class="settings-choice memory-tab" aria-pressed="false" onclick="switchMemoryInlineTab('episodes')" style="display: inline-flex; align-items: center; gap: 6px;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <circle cx="12" cy="12" r="10"></circle>
+                <polyline points="12 6 12 12 16 14"></polyline>
+              </svg>
+              <span>سجل الحلقات</span>
+              <span id="memInlineEpisodesCountBadge" class="badge badge-neutral" style="font-size: 10.5px;">0</span>
+            </button>
+            <button id="memInlineTabBtnEntities" class="settings-choice memory-tab" aria-pressed="false" onclick="switchMemoryInlineTab('entities')" style="display: inline-flex; align-items: center; gap: 6px;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+              </svg>
+              <span>الذاكرة النشطة للجلسات</span>
+              <span id="memInlineSessionsCountBadge" class="badge badge-neutral" style="font-size: 10.5px;">0</span>
+            </button>
+          </div>
+
+          <!-- 3. لوحة الحقائق الدائمة (Facts Tab) -->
+          <div id="memInlinePanelFacts">
+            <!-- نموذج إضافة حقيقة جديدة -->
+            <form id="memInlineAddFactForm" onsubmit="submitMemoryFactInline(event)" style="background: var(--paper-1); padding: 14px; border-radius: 2px; border: 1px solid var(--rule, rgba(148, 163, 184, 0.12)); margin-bottom: 16px;">
+              <input type="hidden" id="memInlineFactId" value="" />
+              <div style="font-weight: 600; font-size: 13.5px; color: var(--ink); margin-bottom: 8px;" id="memInlineFormTitle">
+                + إضافة قاعدة دائمة جديدة إلى ذاكرة الوكلاء
+              </div>
+              <div style="display: flex; flex-direction: column; gap: 10px;">
+                <textarea id="memInlineFactContent" required rows="2" class="settings-textarea" placeholder="أدخل نص القاعدة النظامية أو السياسة هنا..."></textarea>
+                <div style="display: grid; grid-template-columns: 2fr 1fr auto; gap: 10px; align-items: center;">
+                  <select id="memInlineFactCategory" class="settings-select">
+                    <option value="نظام العمل">نظام العمل واللوائح</option>
+                    <option value="الحوكمة والأمان">الحوكمة وضوابط الاعتماد</option>
+                    <option value="التأمينات الاجتماعية">التأمينات الاجتماعية GOSI</option>
+                    <option value="سياسة المنشأة">سياسات وإجراءات المنشأة</option>
+                    <option value="قواعد Odoo">قواعد بيانات Odoo ERP</option>
+                    <option value="general" selected>عام / معلومات إدارية</option>
+                  </select>
+                  <select id="memInlineFactImportance" class="settings-select">
+                    <option value="5">أهمية قصوى (المستوى 5)</option>
+                    <option value="4">عالية (المستوى 4)</option>
+                    <option value="3" selected>متوسطة (المستوى 3)</option>
+                    <option value="2">منخفضة (المستوى 2)</option>
+                    <option value="1">مرجعية (المستوى 1)</option>
+                  </select>
+                  <div style="display: flex; gap: 6px;">
+                    <button type="submit" class="btn btn-primary btn-sm" id="memInlineSubmitBtn">
+                      حفظ للذاكرة
+                    </button>
+                    <button type="button" class="btn btn-secondary btn-sm" id="memInlineCancelBtn" style="display: none;" onclick="cancelEditMemoryFactInline()">
+                      إلغاء
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </form>
+
+            <!-- شريط أدوات الحقائق وقائمة العناصر المباشرة -->
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+              <span style="font-size: 13px; font-weight: 600; color: var(--ink);">القواعد المحفوظة في SQLite:</span>
+              <button type="button" class="btn btn-xs btn-secondary" onclick="clearAllMemoryFacts()" style="color: var(--bad); border-color: rgba(var(--bad-rgb),0.3); display: inline-flex; align-items: center; gap: 4px;">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                </svg>
+                <span>مسح كافة القواعد</span>
+              </button>
+            </div>
+            <div id="memInlineFactsList" style="max-height: 400px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px;">
+              <!-- تملأ ديناميكياً -->
+            </div>
+          </div>
+
+          <!-- 4. لوحة سجل الحلقات التاريخية (Episodes Tab) -->
+          <div id="memInlinePanelEpisodes" style="display: none;">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 10px;">
+              <input type="text" id="memInlineEpisodeSearch" class="settings-input" placeholder="ابحث في استفسارات وأحداث الحلقات السابقة..." oninput="handleEpisodeSearch(this.value)" />
+              <span id="memInlineEpisodesPaginationInfo" style="font-size: 12px; color: var(--muted); font-family: var(--font-mono); white-space: nowrap;">
+                1 - 50 من ...
+              </span>
+            </div>
+            <div id="memInlineEpisodesList" style="max-height: 420px; overflow-y: auto;">
+              <!-- جدول الحلقات -->
+            </div>
+          </div>
+
+          <!-- 5. لوحة الكيانات النشطة للجلسات (Entities Tab) -->
+          <div id="memInlinePanelEntities" style="display: none;">
+            <div style="font-size: 12.5px; color: var(--ink-2); margin-bottom: 12px;">
+              المعلومات والسياقات التي يستحضرها سراج حالياً لكل جلسة محادثة نشطة:
+            </div>
+            <div id="memInlineEntitiesList" style="max-height: 400px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;">
+              <!-- تملأ ديناميكياً -->
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. بطاقة محاسب التكلفة والاستهلاك (Token & Cost Telemetry) -->
+        <div class="panel-card settings-card" id="aiCostAuditorCard">
+          <div class="settings-card-header">
+            <div class="settings-card-title">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+                <line x1="18" y1="20" x2="18" y2="10"></line>
+                <line x1="12" y1="20" x2="12" y2="4"></line>
+                <line x1="6" y1="20" x2="6" y2="14"></line>
+              </svg>
+              <span>استهلاك نماذج سراج</span>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="loadCostTelemetry()" title="تحديث إحصائيات التكلفة">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/>
+              </svg>
+              <span>تحديث</span>
+            </button>
+          </div>
+
+          <!-- إحصائيات الاستهلاك السريعة -->
+          <div id="costTelemetryQuickStats" class="settings-stat-grid" style="margin-bottom: 14px;">
+            <div class="settings-stat-box">
+              <div id="telemetryReqCount" class="settings-stat-num">—</div>
+              <div class="settings-stat-lbl">استجابات النماذج المقاسة</div>
+            </div>
+            <div class="settings-stat-box">
+              <div id="telemetryTokenCount" class="settings-stat-num">—</div>
+              <div class="settings-stat-lbl">التوكنات المبلّغ عنها</div>
+            </div>
+            <div class="settings-stat-box">
+              <div id="telemetryCostUsd" class="settings-stat-num" style="color: var(--ok);">—</div>
+              <div class="settings-stat-lbl">تكلفة API المبلّغ عنها</div>
+            </div>
+            <div class="settings-stat-box">
+              <div id="telemetryAvgLatency" class="settings-stat-num">—</div>
+              <div class="settings-stat-lbl">متوسط زمن الاستجابة</div>
+            </div>
+          </div>
+
+          <p id="costTelemetryNote" class="telemetry-note" role="status"></p>
+          <div id="costTelemetryBreakdown" style="font-size: 12px; color: var(--ink-2); display: flex; flex-direction: column; gap: 6px;">
+            <!-- تفاصيل المزودين والنماذج تملأ عبر JS -->
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="agentFlightDialog" class="agent-flight-dialog" aria-labelledby="agentFlightTitle">
+    <div class="agent-flight-surface" aria-hidden="true"></div>
+    <header class="agent-flight-header">
+      <h2 id="agentFlightTitle"></h2>
+      <button type="button" class="btn btn-secondary" data-flight-close autofocus>إغلاق</button>
+    </header>
+    <div id="agentFlightBody" class="agent-flight-body"></div>
+  </dialog>
+
+  <dialog id="operatorTokenDialog" class="operator-token-dialog" aria-labelledby="operatorTokenTitle"
+    aria-describedby="operatorTokenHelp">
+    <form method="dialog">
+      <h2 id="operatorTokenTitle">رمز المشغّل</h2>
+      <p id="operatorTokenHelp">أدخل رمز المشغّل المعتمد لمتابعة هذا الإجراء. مفتاح مزوّد الذكاء الاصطناعي له حقل منفصل في الإعدادات.</p>
+      <label for="operatorTokenDialogInput">رمز المشغّل (X-API-Key)</label>
+      <input id="operatorTokenDialogInput" type="password" dir="ltr" autocomplete="off" required autofocus />
+      <div class="operator-token-actions">
+        <button type="submit" value="submit" class="btn btn-primary">متابعة</button>
+        <button type="submit" value="cancel" class="btn btn-secondary" formnovalidate>إلغاء</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ==================== DETAILS DRAWER ==================== -->
+  <div id="detailsDrawerOverlay" class="drawer-overlay" onclick="closeDetailsDrawer(event)">
+    <div class="drawer-sheet" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" tabindex="-1"
+      onclick="event.stopPropagation()">
+      <div class="drawer-header">
+        <div>
+          <div id="drawerTitle" style="
+                font-size: 16px;
+                font-weight: 700;
+                color: var(--color-snow);
+              ">
+            تفاصيل الحدث
+          </div>
+          <div id="drawerSubtitle" style="
+                font-size: 12px;
+                color: var(--color-silver-mist);
+                font-family: var(--font-mono);
+                margin-top: 2px;
+              ">
+            توثيق الحدث وأدلة التدقيق
+          </div>
+        </div>
+        <button class="drawer-close-btn" aria-label="أغلق التفاصيل" onclick="closeDetailsDrawer()">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div id="drawerBody" style="
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            font-size: 13px;
+          ">
+        <!-- Filled dynamically -->
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== LOGIC & REAL-TIME STATE ENGINE ==================== -->
+  
+
+    <!-- ==================== OPERATION DETAIL MODAL (CENTERED) ==================== -->
+    <div
+      id="opDetailModalOverlay"
+      class="op-modal-overlay"
+      style="display: none"
+      onclick="if (event.target === this) closeOpDetailModal();"
+    >
+      <div
+        class="op-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="تفاصيل التوثيق"
+      >
+        <button
+          class="op-modal-close"
+          onclick="closeOpDetailModal()"
+          title="إغلاق"
+        >
+          ×
+        </button>
+        <div class="op-modal-title">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="var(--agent-sijil)"
+            style="
+              width: 18px;
+              height: 18px;
+              vertical-align: middle;
+              margin-left: 8px;
+            "
+          >
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+          </svg>
+          توثيق العملية — الوكيل «سجل»
+        </div>
+        <div id="opDetailModalBody">
+          <div
+            style="text-align: center; padding: 30px; color: var(--color-smoke)"
+          >
+            جاري التحميل…
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== QUICK PROMPTS CHEATSHEET MODAL ==================== -->
+    <div
+      id="quickPromptsModalOverlay"
+      class="op-modal-overlay"
+      style="display: none"
+      onclick="if (event.target === this) toggleQuickPromptsModal(false);"
+    >
+      <div
+        class="op-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="أمثلة وقوالب أوامر سراج"
+        onclick="event.stopPropagation()"
+        style="max-width: 680px"
+      >
+        <button
+          class="op-modal-close"
+          onclick="toggleQuickPromptsModal(false)"
+          title="إغلاق"
+        >
+          ×
+        </button>
+        <div class="op-modal-title">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="var(--agent-seraj, #0ea5e9)"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            style="
+              width: 20px;
+              height: 20px;
+              vertical-align: middle;
+              margin-left: 8px;
+            "
+          >
+            <polyline points="4 17 10 11 4 5"></polyline>
+            <line x1="12" y1="19" x2="20" y2="19"></line>
+          </svg>
+          دليل وقوالب أوامر سراج — Odoo HR Cockpit
+        </div>
+        <div
+          class="op-modal-body"
+          style="
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            max-height: 70vh;
+            overflow-y: auto;
+            padding: 18px;
+          "
+        >
+          <p
+            style="
+              margin: 0;
+              font-size: 13px;
+              color: var(--color-silver-mist);
+              line-height: 1.6;
+            "
+          >
+            انقر فوق أي من الأوامر النموذجية أدناه لإدراجها مباشرة في صندوق
+            المحادثة مع «سراج»:
+          </p>
+
+          <div style="display: flex; flex-direction: column; gap: 8px">
+            <div
+              style="
+                font-size: 12px;
+                font-weight: 700;
+                color: var(--color-phosphor-green);
+                text-transform: uppercase;
+              "
+            >
+              ⚖️ نظام العمل السعودي واللوائح (مسار باحث)
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 6px">
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText(
+                    'كم ساعات العمل الرسمية في رمضان للمسلمين؟',
+                  )
+                "
+              >
+                <strong>ساعات رمضان:</strong> «كم ساعات العمل الرسمية في رمضان
+                للمسلمين؟»
+              </div>
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText(
+                    'ما هي شروط وإجراءات إنهاء العقد في فترة التجربة حسب المادة 53 من نظام العمل؟',
+                  )
+                "
+              >
+                <strong>فترة التجربة (المادة 53):</strong> «ما هي شروط وإجراءات
+                إنهاء العقد في فترة التجربة حسب المادة 53؟»
+              </div>
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText(
+                    'احسب مكافأة نهاية الخدمة لعقد غير محدد المدة بعد 4 سنوات من الخدمة',
+                  )
+                "
+              >
+                <strong>مكافأة نهاية الخدمة (المادة 84):</strong> «احسب مكافأة
+                نهاية الخدمة لعقد غير محدد المدة بعد 4 سنوات»
+              </div>
+            </div>
+          </div>
+
+          <div
+            style="
+              display: flex;
+              flex-direction: column;
+              gap: 8px;
+              margin-top: 6px;
+            "
+          >
+            <div
+              style="
+                font-size: 12px;
+                font-weight: 700;
+                color: #38bdf8;
+                text-transform: uppercase;
+              "
+            >
+              🔍 استعلامات Odoo وقواعد البيانات (مسار سراج / قارئ)
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 6px">
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText('استعلم عن الموظفة سارة في Odoo')
+                "
+              >
+                <strong>استعلام موظف:</strong> «استعلم عن الموظفة سارة في Odoo»
+              </div>
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText(
+                    'فحص الوثائق والإقامات المنتهية لجميع الموظفين',
+                  )
+                "
+              >
+                <strong>الإقامات المنتهية:</strong> «فحص الوثائق والإقامات
+                المنتهية لجميع الموظفين»
+              </div>
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText(
+                    'كم عدد الموظفين النشطين في قسم الموارد البشرية؟',
+                  )
+                "
+              >
+                <strong>إحصاء القسم:</strong> «كم عدد الموظفين النشطين في قسم
+                الموارد البشرية؟»
+              </div>
+            </div>
+          </div>
+
+          <div
+            style="
+              display: flex;
+              flex-direction: column;
+              gap: 8px;
+              margin-top: 6px;
+            "
+          >
+            <div
+              style="
+                font-size: 12px;
+                font-weight: 700;
+                color: #fbbf24;
+                text-transform: uppercase;
+              "
+            >
+              ✍️ إجراءات كتابة وتعديل محكومة (تتطلب بوابة HITL)
+            </div>
+            <div style="display: grid; grid-template-columns: 1fr; gap: 6px">
+              <div
+                class="quick-prompt-card"
+                onclick="insertQuickPromptText('عدل مسمى سارة إلى مديرة توظيف')"
+              >
+                <strong>تعديل مسمى:</strong> «عدل مسمى سارة إلى مديرة توظيف»
+              </div>
+              <div
+                class="quick-prompt-card"
+                onclick="
+                  insertQuickPromptText('أرشفة الموظف فهد بن عبد العزيز')
+                "
+              >
+                <strong>أرشفة موظف:</strong> «أرشفة الموظف فهد بن عبد العزيز»
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <!-- ==================== FRONTEND APPLICATION ENGINE ==================== -->
+  <div id="dashboardNotice" role="status" aria-live="polite"></div>
+  <script src="/frontend/js/moxen-despliegue.js?v=20261127_2"></script>
+  <script src="/frontend/js/dashboard.js?v=20261129_2"></script>
+  <script src="/frontend/js/hr-services.js?v=20261129_2"></script>
+  <script src="/frontend/js/odoo-capabilities.js?v=1"></script>
+</body>
+</html>

@@ -1,0 +1,106 @@
+# Environments and secrets
+.env
+.env.*
+!.env.example
+.env.local
+*.env
+
+# Virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Node / JS
+node_modules/
+
+# Large binary model and database files exceeding GitHub 100MB limit
+*.safetensors
+.gitnexus/lbug
+
+# Archives & Temporary files
+*.zip
+*.tar.gz
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# LangGraph API artifacts
+.langgraph_api/
+traces/
+
+# Logs and output directories
+logs/
+output/
+output_catalog/
+samples/
+*.jsonl
+
+# AI models, Ollama binaries, and local weights (>100MB)
+AI/
+
+# Local credentials
+config/odoo_connection.json
+config/llm_config.json
+
+# Backup and cache files
+*.bak
+graphify-out/cache/
+
+# Generated knowledge-graph exports; regenerate with run_graphify_pipeline.py.
+graphify-out/
+
+# Playwright CLI output (may contain credentials)
+.playwright-cli/
+
+# Scratch directory and temporary scripts
+scratch/
+*.patch
+.archify/
+.vscode/
+.windsurf/
+.kiro/
+data/
+diagram*.png
+
+.playwright-mcp/
+
+.taste-skill/
+.playwright/
+Skill_Seekers/
+
+# Local static analysis, coverage, and duplication tool caches/reports
+.ruff_cache/
+.mypy_cache/
+.pyrefly_cache/
+.coverage
+coverage.xml
+htmlcov/
+.jscpd/
+jscpd-report.json
+jscpd-scan.json
+
+# Generated code-health & graph runtime/lock artifacts (preserve tracked configs)
+.desloppify/cache/
+.desloppify/*.lock
+scorecard.png
+.gitnexus/lbug*
+.gitnexus/kuzu*
+.gitnexus/*.tmp
+
+# Operational runtime state (never add live data)
+/approvals/plans/
+/memory_store/
+/chroma_db/
+
