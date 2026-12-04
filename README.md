@@ -573,3 +573,7 @@ pytest tests/test_labor_law_mudaqqiq_routing.py -v
 <div align="center">
 صُمم وطُوّر بأعلى معايير الأمان البرمجي لبيئات الأعمال والموارد البشرية السعودية 🇸🇦
 </div>
+
+## License
+
+The original source code is available under the [Mozilla Public License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and third-party licensing information.
