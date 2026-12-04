@@ -80,6 +80,7 @@ class ConversationSession:
     company_id: Optional[int] = None
     company_name: Optional[str] = None
     pending_clarification: Optional[Dict[str, Any]] = None
+    clarification_binding: Optional[Dict[str, Any]] = field(default=None, repr=False)
     pending_action: Optional[Dict[str, Any]] = None
     history: List[Dict[str, Any]] = field(default_factory=list)
     handoffs: List[Dict[str, Any]] = field(default_factory=list)
@@ -193,6 +194,7 @@ class ConversationSession:
 
     def clear_pending_clarification(self) -> None:
         self.pending_clarification = None
+        self.clarification_binding = None
 
     def clear_pending_action(self) -> None:
         self.pending_action = None

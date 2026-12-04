@@ -28,7 +28,7 @@ def test_cloud_retries_only_temporary_gateway_errors(seraj, monkeypatch, status,
     monkeypatch.setattr("agents.cost_auditor.CostAuditor.get_instance", Mock())
     response = io.BytesIO(b'{"choices":[{"message":{"content":"OK"}}]}')
     send = Mock(side_effect=[HTTPError(None, status, "", {}, None), response])
-    monkeypatch.setattr("urllib.request.urlopen", send)
+    monkeypatch.setattr("llm_config_manager._provider_opener.open", send)
 
     reply = service._call_llm("cloud-test", [{"role": "user", "content": "test"}])
 

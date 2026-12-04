@@ -111,6 +111,43 @@ def guard_user_answer(content, query, result=None, error=None, rewrite=None):
     return None
 
 
+
+def assess_required_evidence(required, verified, outcomes):
+    """Map the current turn's required and verified deliverables onto operation statuses."""
+    missing = [key for key in required if key not in verified]
+    if not missing:
+        return "completed", "complete", missing
+    if any(key in verified for key in required):
+        return "inconclusive", "partially_complete", missing
+    if all(outcomes.get(key) == "permission_denied" for key in missing):
+        return "failed", "denied", missing
+    return "failed", "failed", missing
+
+
+def render_count_evidence(metrics, values, outcomes, arabic):
+    """Render only counts attested by the current scoped tool execution."""
+    if arabic:
+        heading = ("| المؤشر | النتيجة |", "| --- | --- |")
+        failed, denied = "تعذّر التحقق", "رفضت صلاحية القراءة"
+        partial = "النتيجة غير مكتملة. تعذّر التحقق من بعض الأعداد."
+        unavailable = "تعذّر التحقق من الأعداد المطلوبة."
+    else:
+        heading = ("| Metric | Result |", "| --- | --- |")
+        failed, denied = "Could not verify", "Read access denied"
+        partial = "The result is incomplete. Some counts could not be verified."
+        unavailable = "The requested counts could not be verified."
+    lines = list(heading)
+    for metric in metrics:
+        name = metric.arabic_label if arabic else metric.english_label
+        value = values.get(metric.key)
+        shown = str(value) if value is not None else denied if outcomes.get(metric.key) == "permission_denied" else failed
+        lines.append(f"| {name} | {shown} |")
+    if values:
+        lines.extend(("", "المصدر: Odoo عبر فاحص." if arabic else "Source: Odoo via Fahas."))
+    if len(values) != len(metrics):
+        lines.extend(("", partial if values else unavailable))
+    return "\n".join(lines)
+
 def wrong_reply_language(text):
     prose = re.sub(r"```[\s\S]*?```|`[^`]*`|https?://\S+", "", text)
     arabic_words = re.findall(r"[\u0621-\u064a]+", prose)

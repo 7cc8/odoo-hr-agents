@@ -46,12 +46,15 @@ class TestSerajLLMService(unittest.TestCase):
         with (
             patch("llm_config_manager.load_llm_config", return_value=config),
             patch("llm_config_manager.check_local_health", return_value={"available": True}),
-            patch("urllib.request.urlopen", side_effect=[URLError("provider unavailable"), response]) as request,
+            patch("llm_config_manager._provider_opener.open", side_effect=URLError("provider unavailable")) as cloud,
+            patch("urllib.request.urlopen", return_value=response) as local,
         ):
             answer = self.service.generate_grounded_response(user_query="استفسار", user_name="سالم")
 
         self.assertEqual(answer, "رد بديل بنجاح")
-        self.assertEqual([c.args[0].host for c in request.call_args_list], ["llm.invalid", "localhost:11434"])
+        cloud.assert_called_once()
+        local.assert_called_once()
+        self.assertEqual([cloud.call_args.args[0].host, local.call_args.args[0].host], ["llm.invalid", "localhost:11434"])
 
 
 

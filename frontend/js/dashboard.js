@@ -2607,8 +2607,8 @@ function appendSerajMessage(
               يرجى اختيار أحد الإجراءين المعتمدين بخصوص «${escapeHtml(target)}»:
             </div>
             <div class="action-buttons-group">
-              <button class="btn btn-sm btn-primary" onclick="handleClarificationChoice('أرشفة')">أرشفة آمنة (المسار الموصى به)</button>
-              <button class="btn btn-sm btn-danger" onclick="handleClarificationChoice('حذف نهائي')">حذف نهائي محكوم</button>
+              <button class="btn btn-sm btn-primary" onclick="handleClarificationChoice('archive', '${escapeHtml(pendingClarification.clarification_id || '')}')">أرشفة آمنة (المسار الموصى به)</button>
+              <button class="btn btn-sm btn-danger" onclick="handleClarificationChoice('delete', '${escapeHtml(pendingClarification.clarification_id || '')}')">حذف نهائي محكوم</button>
             </div>
           </div>
         `;
@@ -2694,7 +2694,9 @@ function appendSerajMessage(
   container.scrollTop = container.scrollHeight;
 }
 
-function handleClarificationChoice(choice) {
+function handleClarificationChoice(action, clarificationId) {
+  if (!/^[a-f0-9]{32}$/.test(clarificationId) || !["archive", "delete"].includes(action)) return;
+  const choice = action === "archive" ? "أرشفة" : "حذف نهائي";
   const requestedChatId = currentChatId;
   appendUserMessage(choice);
   showTypingIndicator();
@@ -2704,6 +2706,7 @@ function handleClarificationChoice(choice) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message: choice,
+      clarification_choice: { id: clarificationId, action },
       chat_id: currentChatId,
       operation_id: currentOperationId,
       company_id: selectedCompanyId,

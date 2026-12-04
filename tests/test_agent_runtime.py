@@ -179,8 +179,13 @@ def test_seraj_loop_truncates_huge_results_and_emits_a_dashboard_event(monkeypat
     assert answer == "تم"
     tool_msg = seen[1][-1]
     assert tool_msg["role"] == "tool" and len(tool_msg["content"]) < 8300 and "قُصَّت" in tool_msg["content"]
-    kwargs = events.emit_event.call_args.kwargs
-    assert kwargs["operation_id"] == "op1" and kwargs["event_type"] == "tool_execution"
+    tool_events = [
+        call.kwargs for call in events.emit_event.call_args_list
+        if call.kwargs["event_type"] == "tool_execution"
+    ]
+    assert len(tool_events) == 1
+    kwargs = tool_events[0]
+    assert kwargs["operation_id"] == "op1"
     assert kwargs["metadata"]["tool"] == "search_records" and kwargs["metadata"]["truncated"] is True
 
 

@@ -89,15 +89,21 @@ def test_direct_invocation_cannot_override_scope_or_approval(registry):
     handler.assert_called_once_with(connection_id="trusted", company_id=7)
 
 
-def run_seraj(monkeypatch, calls, legacy):
+def run_seraj(monkeypatch, calls, legacy, expected_status):
     service = SerajLLMService()
     monkeypatch.setattr(service.fahas, "execute_query_task", legacy)
     response = iter([calls, {"content": "انتهت الجولة."}])
     model = Mock(side_effect=lambda **_: next(response))
     monkeypatch.setattr(service, "_call_llm", model)
     answer = service._run_tool_calling_loop("fixture", [], ConversationSession(chat_id="synthetic"), "أكمل")
-    assert answer == "انتهت الجولة."
-    return model.call_args.kwargs["messages"][-1]["content"]
+    if expected_status in {"success", "empty_result"}:
+        assert answer == "انتهت الجولة." and service.last_task_status is None
+    else:
+        assert answer and answer != "انتهت الجولة."
+        assert service.last_task_status == "failed"
+    tool_message = model.call_args.kwargs["messages"][-1]["content"]
+    assert expected_status in tool_message
+    return tool_message
 
 
 @pytest.mark.parametrize(("returned", "exception", "status"), [
@@ -113,8 +119,7 @@ def test_seraj_result_status_never_replays_existing_invocation(registry, monkeyp
     tool = Mock(return_value=returned, side_effect=exception)
     legacy = Mock()
     register(registry, "search_records", tool, {"model": {"type": "string"}}, ("model",))
-    value = run_seraj(monkeypatch, tool_call("search_records", {"model": "hr.employee"}), legacy)
-    assert status in value
+    run_seraj(monkeypatch, tool_call("search_records", {"model": "hr.employee"}), legacy, status)
     tool.assert_called_once_with(model="hr.employee")
     legacy.assert_not_called()
 
@@ -127,7 +132,7 @@ def test_seraj_legacy_only_for_missing_valid_known_reads(registry, monkeypatch):
         ("count_records", {"model": "hr.employee", "connection_id": "other"}, "permission_denied"),
         ("count_records", {"model": "hr.employee"}, "success"),
     ]:
-        assert status in run_seraj(monkeypatch, tool_call(name, args), legacy)
+        run_seraj(monkeypatch, tool_call(name, args), legacy, status)
     legacy.assert_called_once_with("count_records", {"model": "hr.employee", "connection_id": "default"})
 
 
@@ -136,7 +141,7 @@ def test_no_fallback_when_denied_even_if_model_repeats_the_call(registry, monkey
     legacy = Mock()
     register(registry, "count_records", tool, allowed_agents={"fahas"})
     denied = tool_call("count_records", {})["tool_calls"]
-    assert "permission_denied" in run_seraj(monkeypatch, {"tool_calls": denied * 2}, legacy)
+    run_seraj(monkeypatch, {"tool_calls": denied * 2}, legacy, "permission_denied")
     tool.assert_not_called()
     legacy.assert_not_called()
 

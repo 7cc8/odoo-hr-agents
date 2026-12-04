@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
@@ -43,6 +43,11 @@ def _owned_session(chat_id: str):
 
 # ==================== SCHEMAS ====================
 
+class DestructiveClarificationChoice(BaseModel):
+    id: str
+    action: Literal["archive", "delete"]
+
+
 class SerajChatApiRequest(BaseModel):
     message: str
     chat_id: str = "web_default"
@@ -51,6 +56,7 @@ class SerajChatApiRequest(BaseModel):
     company_name: Optional[str] = None
     connection_id: Optional[str] = "default"
     user_name: Optional[str] = "المستخدم"
+    clarification_choice: Optional[DestructiveClarificationChoice] = None
 
 
 class ChatMessage(BaseModel):
@@ -151,12 +157,16 @@ async def _scoped_seraj_chat(
                     company_id=c_id,
                     operation_id=op_id,
                     **({"allow_contract_pay": True} if private_contract else {}),
+                    **({"clarification_choice": payload.clarification_choice.model_dump()}
+                       if payload.clarification_choice is not None else {}),
                 )
                 control.finish()
                 session = SerajSessionManager.get_instance().get_session(payload.chat_id)
                 approval_status = getattr(seraj, "last_approval_execution_status", None)
                 if approval_status in {"completed", "failed", "cancelled", "inconclusive"}:
                     srv.update_operation_status(op_id, approval_status)
+                elif getattr(seraj, "last_task_status", None):
+                    srv.update_operation_status(op_id, seraj.last_task_status)
                 elif not session.pending_action and not session.pending_clarification:
                     srv.update_operation_status(op_id, "completed")
             except asyncio.CancelledError:

@@ -89,24 +89,29 @@ def _truncate(content: str, limit: int) -> tuple[str, bool]:
 
 
 @execution_scope()
+def run_with_tool_budget(invoke: Callable[[], Any], timeout: Optional[float] = 60.0) -> Any:
+    """Apply the same tool deadline and cancellation to model-led and deterministic reads."""
+    def checked():
+        check_execution()
+        return invoke()
+
+    check_execution()
+    if timeout is None:
+        return checked()
+    control = current_execution()
+    assert control is not None
+    with control.tool_budget(timeout) as deadline:
+        future = _TOOL_POOL.submit(copy_context().run, checked)
+        try:
+            return control.wait_for_tool(future, deadline)
+        except ExecutionStopped:
+            future.cancel()
+            raise
+
+
 def _run_one_tool(spec: AgentSpec, execute_tool: ExecuteTool, name: str, args: Dict[str, Any]) -> ToolOutcome:
     try:
-        check_execution()
-        if spec.tool_timeout_s is not None:
-            control = current_execution()
-            assert control is not None
-            def invoke():
-                check_execution()
-                return execute_tool(name, args)
-
-            with control.tool_budget(spec.tool_timeout_s) as deadline:
-                future = _TOOL_POOL.submit(copy_context().run, invoke)
-                try:
-                    return control.wait_for_tool(future, deadline)
-                except ExecutionStopped:
-                    future.cancel()
-                    raise
-        return execute_tool(name, args)
+        return run_with_tool_budget(lambda: execute_tool(name, args), spec.tool_timeout_s)
     except ExecutionStopped:
         raise
     except Exception as exc:
@@ -134,6 +139,7 @@ def run_agent(
     execute_tool: ExecuteTool,
     final_guard: Optional[FinalGuard] = None,
     on_event: Optional[EventSink] = None,
+    finish_after_tools: Optional[Callable[[], Optional[str]]] = None,
 ) -> AgentRun:
     """Run `spec` until the model answers without asking for a tool, or the turn cap is hit."""
     convo = list(messages)
@@ -164,6 +170,19 @@ def run_agent(
         run.model = reply.get("_model_used")
         tool_calls = reply.get("tool_calls")
         content = reply.get("content") or ""
+
+        if tool_calls is not None and (
+            not isinstance(tool_calls, list) or any(
+                not isinstance(call, dict) or not isinstance(call.get("function"), dict)
+                or not isinstance(call["function"].get("name"), str)
+                or not call["function"]["name"].strip()
+                for call in tool_calls
+            )
+        ):
+            run.last_tool_error = "تعذر إتمام الطلب بسبب استجابة أدوات غير صالحة."
+            run.status = STATUS_LLM_UNAVAILABLE
+            _emit(on_event, "malformed_tool_calls", {"agent": spec.name, "turn": turn})
+            return run
 
         if not tool_calls:
             if final_guard is not None:
@@ -210,6 +229,13 @@ def run_agent(
             _emit(on_event, "tool_call", {"agent": spec.name, "result_preview": outcome.content[:2000], **step.__dict__})
 
             convo.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": body})
+
+        if finish_after_tools is not None:
+            answer = finish_after_tools()
+            if answer is not None:
+                check_execution()
+                run.status, run.answer = STATUS_ANSWERED, answer
+                return run
 
     _emit(on_event, "max_turns", {"agent": spec.name, "turns": run.turns})
     return run

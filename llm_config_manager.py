@@ -152,10 +152,9 @@ def load_llm_config() -> Dict[str, Any]:
     if env_local_model and not config["local"].get("model"):
         config["local"]["model"] = env_local_model
 
-    preset = PROVIDER_PRESETS.get(config["cloud"].get("provider"), PROVIDER_PRESETS["custom"])
-    env_cloud_key = os.environ.get(preset["env_key"])
-    if env_cloud_key and not config["cloud"].get("api_key"):
-        config["cloud"]["api_key"] = env_cloud_key
+    cloud = config["cloud"]
+    if not cloud.get("api_key"):
+        cloud["api_key"] = _provider_environment_key(cloud["provider"], cloud["base_url"])
 
     # تصحيح نموذج Gemini إذا كان معلقاً على openrouter/auto أو اسماً قديماً
     cld_prov = str(config["cloud"].get("provider") or "").lower()
@@ -364,31 +363,110 @@ def check_local_health(base_url: Optional[str] = None, auto_start: bool = True, 
     }
 
 
-def chat_request_target(base_url: str, api_key: Optional[str]) -> Tuple[str, Dict[str, str], bool]:
-    """Build the transport shared by the model probe and Seraj."""
-    from urllib.parse import urlparse
+class ProviderRedirectError(OSError):
+    """A cloud provider returned a redirect that was not followed."""
 
-    base_url = base_url.strip().rstrip("/")
-    parsed = urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        raise ValueError("Invalid provider URL")
-    if parsed.query or parsed.fragment or parsed.username or parsed.password:
-        raise ValueError("Invalid provider URL")
-    native = parsed.hostname == "api.anthropic.com"
-    suffix = "/messages" if native else "/chat/completions"
-    url = base_url if base_url.endswith(suffix) else base_url + suffix
-    headers = {
+
+class _NoProviderRedirect(urllib.request.HTTPRedirectHandler):
+    def http_error_302(self, req, fp, code, msg, headers):
+        fp.close()
+        raise ProviderRedirectError("Provider redirect blocked")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+_provider_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoProviderRedirect())
+
+
+def _provider_origin(url: str) -> tuple[str, str, int]:
+    try:
+        if (not isinstance(url, str) or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)
+                or any(c in url for c in "\\?#")):
+            raise ValueError
+        parsed = urllib.parse.urlsplit(url)
+        host, port = parsed.hostname, parsed.port
+        if (parsed.scheme not in ("http", "https") or not host or "%" in host
+                or parsed.username is not None or parsed.password is not None
+                or parsed.netloc.endswith(":") or port == 0):
+            raise ValueError
+        return parsed.scheme, host, port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        raise ValueError("Invalid provider URL") from None
+
+
+def _provider_environment_key(provider: str, base_url: str) -> str:
+    try:
+        origin = _provider_origin(base_url.strip())
+    except (AttributeError, ValueError):
+        return ""
+    # Installed named-provider keys belong to that provider's configured origin.
+    # Explicit credentials still support independently configured compatible endpoints.
+    if provider in PROVIDER_PRESETS and provider != "custom":
+        preset = PROVIDER_PRESETS[provider]
+        if origin == _provider_origin(preset["base_url"]):
+            return os.environ.get(preset["env_key"], "")
+        return ""
+    if origin == ("https", "api.apinex.bond", 443):
+        return os.environ.get("APINEX_API_KEY", "")
+    return os.environ.get(PROVIDER_PRESETS["custom"]["env_key"], "")
+
+
+def _provider_headers() -> dict[str, str]:
+    return {
         "Content-Type": "application/json",
         "User-Agent": "OdooHRAgents/1.0",
         "HTTP-Referer": "http://localhost:8000",
         "X-Title": "Odoo HR Agents",
     }
-    if api_key and native:
-        headers["x-api-key"] = api_key.strip()
-        headers["anthropic-version"] = "2023-06-01"
-    elif api_key:
-        headers["Authorization"] = f"Bearer {api_key.strip()}"
-    return url, headers, native
+
+
+def chat_request_target(base_url: str) -> tuple[str, bool]:
+    base_url = base_url.strip().rstrip("/")
+    _, host, _ = _provider_origin(base_url)
+    native = host == "api.anthropic.com"
+    suffix = "/messages" if native else "/chat/completions"
+    return (base_url if base_url.endswith(suffix) else base_url + suffix), native
+
+
+def open_provider_request(base_url: str, destination: str, api_key: str, *,
+                          timeout: float, data: bytes | None = None, native: bool = False):
+    """Use one validated origin for credentialed discovery, probes and inference."""
+    origin = _provider_origin(base_url.strip())
+    if _provider_origin(destination) != origin:
+        raise ValueError("Provider destination does not match configured origin")
+    scheme, host, _ = origin
+    if scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("Provider credentials require HTTPS outside loopback")
+    key = (api_key or "").strip()
+    if not key or any(c.isspace() or not 32 < ord(c) < 127 for c in key):
+        raise ValueError("Invalid provider credential configuration")
+    headers = _provider_headers()
+    if native:
+        headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
+    else:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(destination, data=data, headers=headers)
+    try:
+        return _provider_opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as error:
+        error.close()
+        if 300 <= error.code < 400:
+            raise ProviderRedirectError("Provider redirect blocked") from None
+        raise urllib.error.HTTPError(None, error.code, "Provider HTTP error", {}, None) from None
+    except (TimeoutError, urllib.error.URLError) as error:
+        if isinstance(error, TimeoutError) or isinstance(getattr(error, "reason", None), TimeoutError):
+            raise TimeoutError("Provider request timed out") from None
+        raise OSError("Provider connection failed") from None
+
+
+def discover_provider_models(base_url: str, api_key: str, *, timeout: float = 20):
+    """Fetch the OpenAI-compatible model catalog without issuing inference."""
+    endpoint, native = chat_request_target(base_url)
+    if native:
+        raise ValueError("OpenAI-compatible model discovery requires a compatible endpoint")
+    with open_provider_request(base_url, endpoint.removesuffix("/chat/completions") + "/models",
+                               api_key, timeout=timeout) as response:
+        return json.load(response)
 
 
 def chat_generation_options(url: str, max_tokens: int) -> Dict[str, Any]:
@@ -422,7 +500,7 @@ def check_cloud_health(
     started = time.perf_counter()
     result = {"provider": provider, "model": model_name, "available": False}
     try:
-        endpoint, headers, native = chat_request_target(url, key)
+        endpoint, native = chat_request_target(url)
         payload = {
             "model": model_name,
             "messages": [{"role": "user", "content": "Reply with OK."}],
@@ -435,8 +513,8 @@ def check_cloud_health(
                 "parameters": {"type": "object", "properties": {}},
             }}]
             payload["tool_choice"] = "auto"
-        req = urllib.request.Request(endpoint, data=json.dumps(payload).encode("utf-8"), headers=headers)
-        with urllib.request.urlopen(req, timeout=20) as response:
+        with open_provider_request(url, endpoint, key, data=json.dumps(payload).encode("utf-8"),
+                                   timeout=20, native=native) as response:
             data = json.load(response)
         message = (data.get("choices") or [{}])[0].get("message") or {}
         has_reply = any(block.get("type") == "text" and block.get("text") for block in data.get("content", [])) if native else bool(message.get("content") or message.get("tool_calls"))
@@ -456,6 +534,10 @@ def check_cloud_health(
 
 
 def cloud_failure_message(error: Exception) -> str:
+    if isinstance(error, ProviderRedirectError):
+        return "رفض التطبيق إعادة توجيه طلب المزود خارج مسار الاتصال المحدد."
+    if isinstance(error, TimeoutError):
+        return "انتهت مهلة انتظار رد النموذج السحابي."
     if isinstance(error, urllib.error.HTTPError):
         if error.code in (401, 403):
             return f"رفض المزود المصادقة أو صلاحية استخدام النموذج (HTTP {error.code})."

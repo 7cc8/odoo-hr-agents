@@ -38,7 +38,7 @@ def flow(tmp_path, monkeypatch):
     }
     monkeypatch.setattr("llm_config_manager.load_llm_config", lambda: config)
     provider = Mock(side_effect=URLError(PROVIDER_DETAIL))
-    monkeypatch.setattr("urllib.request.urlopen", provider)
+    monkeypatch.setattr("llm_config_manager._provider_opener.open", provider)
     rpc = Mock(return_value=[DEPARTMENT])
     repo = SimpleNamespace(
         get_company_ids=lambda: [7], _models=SimpleNamespace(execute_kw=rpc),

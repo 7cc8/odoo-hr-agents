@@ -503,21 +503,9 @@ class FahasAgent:
         assert_read_policy(domain=domain)
         repo = self.get_repository(connection_id)
 
-        query_domain = list(domain) if domain and isinstance(domain, list) else []
-
         company_id = self._read_company(repo, company_id)
-        query_domain = self._company_domain(model_clean, query_domain, company_id)
-
-        # معالجة المؤرشفين
-        context: Dict[str, Any] = {}
-        if company_id is not None:
-            context["allowed_company_ids"] = [company_id]
-        is_archived_query = include_archived or any(
-            isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "active"
-            for cond in query_domain
-        )
-        if is_archived_query:
-            context["active_test"] = False
+        query_domain, context = self.count_query(model_clean, domain, company_id, include_archived)
+        operation = "search_count"
 
         try:
             kwargs: Dict[str, Any] = {}
@@ -529,12 +517,15 @@ class FahasAgent:
                 repo.uid,
                 repo.api_key,
                 model_clean,
-                "search_count",
+                operation,
                 [query_domain],
                 kwargs,
             )
             if type(count) is not int or count < 0:
                 raise FahasExecutionError("استجابة تعداد السجلات غير صالحة.")
+            from count_evidence import record_count
+
+            record_count(model_clean, operation, company_id, query_domain, context, count)
             return {
                 "model": model_clean,
                 "count": count,
@@ -547,6 +538,18 @@ class FahasAgent:
         except Exception as exc:
             logger.error("فاحص: فشل حساب عدد السجلات في %s: %s", model_clean, type(exc).__name__)
             raise FahasExecutionError(f"فشل حساب عدد السجلات في «{model_clean}» عبر فاحص.") from exc
+
+    @staticmethod
+    def count_query(model, domain, company_id, include_archived=False):
+        query_domain = FahasAgent._company_domain(model, list(domain) if isinstance(domain, list) else [], company_id)
+        context = {}
+        if company_id is not None:
+            context["allowed_company_ids"] = [company_id]
+        if include_archived or any(
+            isinstance(clause, (list, tuple)) and clause and clause[0] == "active" for clause in query_domain
+        ):
+            context["active_test"] = False
+        return query_domain, context
 
     def search_records(
         self,
