@@ -91,6 +91,9 @@ def test_consumed_approval_is_still_rejected():
 def _report(tmp_path):
     report = {"header": {"run_id": "run1", "source_hash": "h", "source_file_name": "f.xlsx"},
               "rows": [{"excel_row_number": 3, "final_status": "accepted", "row_hash": "hash3"}]}
+    from approval_schema import bind_excel_preview
+
+    bind_excel_preview(report)
     path = tmp_path / "dry_run_report.json"
     path.write_text(json.dumps(report), encoding="utf-8")
     return path
@@ -114,7 +117,8 @@ def test_web_approve_endpoint_writes_an_expiry(tmp_path, monkeypatch):
     report = _report(tmp_path)
     r = TestClient(web_service.app).post(
         "/api/approve", headers={"X-API-Key": TOKEN},
-        json={"report_path": str(report), "rows": [3], "approved_by": "khaled"})
+        json={"report_path": str(report), "rows": [3], "approved_by": "khaled",
+              "preview_hash": json.loads(report.read_text(encoding="utf-8"))["preview_hash"]})
     assert r.status_code == 200, r.text
     data = json.loads((tmp_path / "approval.json").read_text(encoding="utf-8"))
     assert data["expires_at"] > data["approved_at"] and data["is_consumed"] is False
@@ -133,10 +137,26 @@ def test_approve_and_execute_writes_an_expiry_before_calling_the_writer(tmp_path
     source = tmp_path / "employees.xlsx"
     source.write_bytes(b"x")
     (run_dir / "telegram_session.json").write_text(json.dumps({"input_path": str(source)}), encoding="utf-8")
+    from hashlib import sha256
+    from odoo_config_manager import OdooExecutionScope
+
+    scope = OdooExecutionScope("default", {
+        "url": "http://odoo.invalid", "db": "db", "username": "u", "api_key": "k",
+    }, 1)
+    monkeypatch.setattr("odoo_config_manager.resolve_odoo_connection", lambda *_: scope)
+    monkeypatch.setattr("api.routers.excel.verified_odoo_scope", lambda *_: scope)
     (run_dir / "dry_run_report.json").write_text(json.dumps({
-        "header": {"run_id": "runabc", "source_hash": "h", "source_file_name": "employees.xlsx"},
+        "header": {"run_id": "runabc", "source_hash": sha256(source.read_bytes()).hexdigest(),
+                   "source_file_name": "employees.xlsx", "target_company_id": 1,
+                   "odoo_connection_identity": scope.identity},
         "rows": [{"excel_row_number": 3, "final_status": "accepted", "row_hash": "hash3"}]}), encoding="utf-8")
 
+    from approval_schema import bind_excel_preview
+
+    report_file = run_dir / "dry_run_report.json"
+    report = json.loads(report_file.read_text(encoding="utf-8"))
+    bind_excel_preview(report)
+    report_file.write_text(json.dumps(report), encoding="utf-8")
     seen = {}
 
     def fake_run_writer(input_path, report_path, approval_path, out_dir, repo, gateway, **kwargs):
@@ -146,7 +166,7 @@ def test_approve_and_execute_writes_an_expiry_before_calling_the_writer(tmp_path
     monkeypatch.setattr(web_service.writer, "run_writer", fake_run_writer)
     monkeypatch.setattr(web_service, "OdooWriteGateway", lambda *a, **k: object())
     monkeypatch.setattr(web_service, "OdooReadonlyRepository", lambda *a, **k: type("R", (), {"get_default_company": lambda s: {"id": 1}})())
-    r = TestClient(web_service.app).post("/api/approve-and-execute", headers={"X-API-Key": TOKEN}, json={"run_id": "runabc"})
+    r = TestClient(web_service.app).post("/api/approve-and-execute", headers={"X-API-Key": TOKEN}, json={"run_id": "runabc", "preview_hash": report["preview_hash"]})
     assert r.status_code == 200, r.text
     approval = seen["approval"]
     assert approval["is_consumed"] is False and not approval["expires_at"].startswith("2099")

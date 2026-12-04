@@ -218,38 +218,42 @@ class TemplateDetector:
             logger.error(f"Failed to load workbook: {e}")
             raise
         
-        sheet_names = wb.sheetnames
-        logger.info(f"Detected {len(sheet_names)} sheets: {sheet_names}")
-        
-        # فحص كل sheet
-        sheets: List[SheetInfo] = []
-        total_rows = 0
-        requires_agents: Set[str] = set()
-        
-        for sheet_name in sheet_names:
-            ws = wb[sheet_name]
-            row_count = ws.max_row - 1  # -1 للـ header
-            
-            # تحديد نوع الـ sheet
-            sheet_type, agents, priority = self._identify_sheet_type(sheet_name)
-            
-            if sheet_type and agents:  # لو sheet مُعرّف
-                sheet_info = SheetInfo(
-                    name=sheet_name,
-                    sheet_type=sheet_type,
-                    row_count=row_count,
-                    agents=agents,
-                    priority=priority,
-                )
-                sheets.append(sheet_info)
-                total_rows += row_count
-                requires_agents.update(agents)
-                
-                logger.info(
-                    f"Sheet '{sheet_name}': type={sheet_type}, "
-                    f"rows={row_count}, agents={agents}"
-                )
-        
+        try:
+            sheet_names = wb.sheetnames
+            logger.info(f"Detected {len(sheet_names)} sheets: {sheet_names}")
+
+            # فحص كل sheet
+            sheets: List[SheetInfo] = []
+            total_rows = 0
+            requires_agents: Set[str] = set()
+
+            for sheet_name in sheet_names:
+                ws = wb[sheet_name]
+                row_count = ws.max_row - 1  # -1 للـ header
+
+                # تحديد نوع الـ sheet
+                sheet_type, agents, priority = self._identify_sheet_type(sheet_name)
+
+                if sheet_type and agents:  # لو sheet مُعرّف
+                    sheet_info = SheetInfo(
+                        name=sheet_name,
+                        sheet_type=sheet_type,
+                        row_count=row_count,
+                        agents=agents,
+                        priority=priority,
+                    )
+                    sheets.append(sheet_info)
+                    total_rows += row_count
+                    requires_agents.update(agents)
+
+                    logger.info(
+                        f"Sheet '{sheet_name}': type={sheet_type}, "
+                        f"rows={row_count}, agents={agents}"
+                    )
+
+        finally:
+            wb.close()
+
         # تحديد نوع الـ Template
         template_type = self._determine_template_type(sheets)
         

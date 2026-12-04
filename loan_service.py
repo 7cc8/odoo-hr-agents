@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from execution_control import ExecutionStopped, check_execution, current_execution, execution_scope
+
 import os
 import math
 import json
@@ -22,7 +24,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_loan_write_gateway import OdooLoanWriteGateway
 from eos_service import detect_employee_nationality, calculate_service_period_components
 from saudi_labor_law_rules import calculate_end_of_service_benefit, ContractType
@@ -205,6 +209,7 @@ class LoanService:
         manager_id: Optional[int] = None,
         explicit_is_saudi: Optional[bool] = None,
         explicit_wage: Optional[float] = None,
+        state: str = "dep_approval",
     ) -> LoanDryRunResult:
         """
         الفحص والتدقيق التجريبي لطلب السلفة/القرض وفق المادة 92 من نظام العمل السعودي.
@@ -333,6 +338,8 @@ class LoanService:
         if is_valid:
             token = f"LOAN-{uuid.uuid4().hex[:8].upper()}"
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
+                "_state": state,
                 "employee_id": employee_id,
                 "loan_amount": loan_amount,
                 "installment_amount": calc_inst,
@@ -373,6 +380,7 @@ class LoanService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def apply_loan(
         self,
         approval_token: str,
@@ -397,7 +405,7 @@ class LoanService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token, None)
+        payload = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo, expected_state=state)
         if not payload:
             return LoanExecutionResult(
                 success=False,
@@ -409,7 +417,7 @@ class LoanService:
                 term=0,
                 state="",
                 readback_verified=False,
-                message_ar=f"رمز الموافقة '{approval_token}' غير صالح أو منتهي الصلاحية.",
+                message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية.",
                 audit_logged=False
             )
 
@@ -428,7 +436,9 @@ class LoanService:
                 audit_logged=False
             )
 
+        created_id = None
         try:
+            check_execution()
             created_id = self.write_gateway.create_employee_loan(
                 employee_id=payload["employee_id"],
                 loan_amount=payload["loan_amount"],
@@ -443,7 +453,9 @@ class LoanService:
             )
 
             if state in ("dep_approval", "hr_approval", "paid"):
-                self.write_gateway.approve_employee_loan(created_id, target_state=state)
+                check_execution()
+                if not self.write_gateway.approve_employee_loan(created_id, target_state=state):
+                    raise RuntimeError("لم يؤكد Odoo تغيير حالة السلفة.")
 
             # التحقق المستقل بعد الكتابة (Readback Verification)
             read_back = self.write_gateway.read_employee_loan(created_id)
@@ -465,7 +477,8 @@ class LoanService:
             }
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(audit_entry), ensure_ascii=False) + "\n")
 
             msg = (
                 f"تم اعتماد وتسجيل سلفة الموظف بنجاح في Odoo برقم #{created_id} "
@@ -485,17 +498,33 @@ class LoanService:
                 message_ar=msg,
                 audit_logged=True
             )
-        except Exception as e:
+        except ExecutionStopped:
+            raise
+        except Exception:
+            status = "partial" if created_id is not None else (
+                "inconclusive" if current_execution().write_dispatched else "failed"
+            )
+            audit_logged = False
+            try:
+                os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
+                with open(self.audit_log_path, "a", encoding="utf-8") as audit:
+                    audit.write(json.dumps({
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                        "event": "APPLY_EMPLOYEE_LOAN", "loan_id": created_id, "state": status,
+                    }) + "\n")
+                audit_logged = True
+            except OSError:
+                pass
             return LoanExecutionResult(
                 success=False,
-                loan_id=None,
+                loan_id=created_id,
                 employee_id=payload["employee_id"],
                 employee_name=payload["employee_name"],
                 loan_amount=payload["loan_amount"],
                 installment_amount=payload["installment_amount"],
                 term=payload["term"],
-                state="failed",
+                state=status,
                 readback_verified=False,
-                message_ar=f"فشل تسجيل السلفة في Odoo: {str(e)}",
-                audit_logged=False
+                message_ar="تعذّر إتمام دورة السلفة. راجع سجل العملية قبل أي محاولة جديدة.",
+                audit_logged=audit_logged
             )

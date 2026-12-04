@@ -1,4 +1,7 @@
 ﻿import time, unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from approval_plan_schema import ApprovalPlan
 from unittest.mock import MagicMock, patch
 from deletion_policy import create_deletion_plan, DeletionPolicyError
 from fahas_service import FahasAgent
@@ -7,8 +10,13 @@ from seraj_llm_service import SerajLLMService
 from seraj_session_manager import SerajSessionManager
 
 
+from odoo_config_manager import resolve_odoo_connection
+
+
 class TestSerajControlledDeletion(unittest.TestCase):
     def setUp(self):
+        plan_dir = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch("approval_plan_schema.PLANS_DIR", Path(plan_dir)))
         self.session_mgr = SerajSessionManager.get_instance()
         self.chat_id = 'test_del_88'
         self.session_mgr.reset_session(self.chat_id)
@@ -18,6 +26,11 @@ class TestSerajControlledDeletion(unittest.TestCase):
 
     def tearDown(self):
         self.session_mgr.reset_session(self.chat_id)
+
+    def _save_delete_preview(self, record_id):
+        preview = ApprovalPlan.create("delete", "hr.employee", [record_id], {}, self.chat_id)
+        preview.save()
+        return preview.plan_id
 
     def test_1_ambiguous_delete_asks_clarification(self):
         resp = self.seraj.chat_turn('احذف سارة', chat_id=self.chat_id)
@@ -95,7 +108,8 @@ class TestSerajControlledDeletion(unittest.TestCase):
         session = self.session_mgr.get_session(self.chat_id)
         session.pending_action = {
             'action_type': 'delete', 'model': 'hr.employee', 'record_id': 42,
-            'record_name': 'موظف مرتبط', 'plan_id': 'fk001',
+            'record_name': 'موظف مرتبط', 'plan_id': self._save_delete_preview(42),
+            "connection_identity": resolve_odoo_connection("default").target_identity,
             'model_label': 'سجل الموظفين (hr.employee)',
             'expires_at': time.time() + 300, 'consumed': False,
             'user_id': str(self.chat_id), 'connection_id': 'default',
@@ -134,7 +148,8 @@ class TestSerajControlledDeletion(unittest.TestCase):
         session = self.session_mgr.get_session(self.chat_id)
         session.pending_action = {
             'action_type': 'delete', 'model': 'hr.employee', 'record_id': 99,
-            'record_name': 'موظف تجريبي', 'plan_id': 'del999',
+            'record_name': 'موظف تجريبي', 'plan_id': self._save_delete_preview(99),
+            "connection_identity": resolve_odoo_connection("default").target_identity,
             'model_label': 'سجل الموظفين (hr.employee)',
             'expires_at': time.time() + 300, 'consumed': False,
             'user_id': str(self.chat_id), 'connection_id': 'default',
@@ -153,7 +168,8 @@ class TestSerajControlledDeletion(unittest.TestCase):
         session = self.session_mgr.get_session(self.chat_id)
         session.pending_action = {
             'action_type': 'delete', 'model': 'hr.employee', 'record_id': 55,
-            'record_name': 'موظف للاختبار', 'plan_id': 'inc001',
+            'record_name': 'موظف للاختبار', 'plan_id': self._save_delete_preview(55),
+            "connection_identity": resolve_odoo_connection("default").target_identity,
             'model_label': 'سجل الموظفين (hr.employee)',
             'expires_at': time.time() + 300, 'consumed': False,
             'user_id': str(self.chat_id), 'connection_id': 'default',

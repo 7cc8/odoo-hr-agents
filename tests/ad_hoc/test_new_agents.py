@@ -67,38 +67,6 @@ def test_fahas_simple():
     return result
 
 
-def test_integration_with_langgraph():
-    """اختبار التكامل مع LangGraph"""
-    print("\n" + "=" * 60)
-    print("اختبار التكامل مع LangGraph")
-    print("=" * 60)
-    
-    try:
-        from graph.build_graph import build_graph
-        from langgraph.checkpoint.memory import MemorySaver
-        
-        print("\n1. بناء Graph مع checkpointer...")
-        graph = build_graph(checkpointer=MemorySaver())
-        
-        print("2. اختبار استعلام عبر Graph...")
-        result = graph.invoke(
-            {
-                "chat_id": "test_1",
-                "user_query": "كم عدد الموظفين؟",
-                "user_name": "مختبر",
-            },
-            config={"configurable": {"thread_id": "test_thread_1"}}
-        )
-        
-        print(f"\nالإجابة: {result.get('answer', 'لا توجد إجابة')}")
-        print("\n" + "=" * 60)
-        
-    except Exception as e:
-        print(f"❌ خطأ في التكامل: {e}")
-        import traceback
-        traceback.print_exc()
-
-
 def main():
     """النقطة الرئيسية"""
     print("\n🚀 اختبار الوكلاء الذكية الجديدة\n")
@@ -115,10 +83,7 @@ def main():
     # الاختبارات
     try:
         # 1. اختبار فاحص مباشرة
-        result1 = test_fahas_simple()
-        
-        # 2. اختبار التكامل مع LangGraph
-        # test_integration_with_langgraph()  # سنفعّله بعد التأكد
+        test_fahas_simple()
         
         print("\n✅ الاختبارات اكتملت!")
         

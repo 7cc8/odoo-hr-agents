@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import xmlrpc.client
+from odoo_write_gateway import require_created_record_id, require_update_acknowledgement
+from execution_control import controlled_rpc_proxy, external_call
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
 
@@ -31,8 +32,8 @@ class OdooAttendanceWriteGateway:
         effective_login = login or username or ""
         self.login = effective_login
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
         self.uid = self._common.authenticate(self.db, effective_login, password, {})
         if not self.uid:
             raise AttendanceWriteGatewayError("فشل مصادقة بوابة كتابة الحضور في أودو.")
@@ -52,8 +53,9 @@ class OdooAttendanceWriteGateway:
         if method not in _ALLOWED_METHODS:
             raise AttendanceWriteGatewayError(f"الإجراء '{method}' غير مصرح به عبر بوابة الحضور.")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method,
+            args, kwargs or {}, write=method not in {"read", "search_read"},
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -88,9 +90,7 @@ class OdooAttendanceWriteGateway:
             "in_mode": in_mode,
         }
         created_id = self._call(ATTENDANCE_MODEL, "create", [vals])
-        if isinstance(created_id, list):
-            raise AttendanceWriteGatewayError("أرجعت أودو قائمة بدلاً من معرّف سجل منفرد.")
-        return int(created_id)
+        return require_created_record_id(created_id)
 
     def check_out(
         self,
@@ -112,7 +112,7 @@ class OdooAttendanceWriteGateway:
             "out_mode": out_mode,
         }
         res = self._call(ATTENDANCE_MODEL, "write", [[attendance_id], vals])
-        return bool(res)
+        return require_update_acknowledgement(res)
 
     def create_attendance_record(self, values: Dict[str, Any]) -> int:
         """
@@ -124,9 +124,7 @@ class OdooAttendanceWriteGateway:
                 raise AttendanceWriteGatewayError(f"الحقل '{r}' مطلوب لإنشاء سجل الحضور.")
 
         created_id = self._call(ATTENDANCE_MODEL, "create", [values])
-        if isinstance(created_id, list):
-            raise AttendanceWriteGatewayError("أرجعت أودو قائمة بدلاً من معرّف سجل منفرد.")
-        return int(created_id)
+        return require_created_record_id(created_id)
 
     def read_attendance(
         self,

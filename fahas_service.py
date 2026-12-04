@@ -16,10 +16,23 @@
 
 from __future__ import annotations
 
+from execution_control import ExecutionStopped, check_execution, external_call
+
+from dataclasses import replace
+from datetime import date
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from odoo_capability_service import (
+    _RPC_FAILURES,
+    CapabilityProfile,
+    CapabilityRequirement,
+    CapabilityResolver,
+    RequiredField,
+    classify_read_failure,
+)
+from odoo_config_manager import current_odoo_scope
 from odoo_readonly_repository import OdooReadonlyRepository, OdooReadonlyRepositoryError
 
 logger = logging.getLogger("fahas_service")
@@ -38,31 +51,6 @@ DISCIPLINARY_DEPARTMENT_MARKERS = (
     "مخالفة سياسة",
     "بند لائحة الجزاءات",
 )
-
-
-def check_consistency(groups: List[Dict[str, Any]], total: int) -> Dict[str, Any]:
-    """
-    فحص اتساق البيانات: مجموع عدد الشركات يجب أن يساوي الإجمالي
-    دالة حتمية خارج الوكلاء
-    """
-    if not groups:
-        return {
-            "is_consistent": True,
-            "message": "لا توجد مجموعات للفحص",
-            "groups_sum": 0,
-            "total": total,
-        }
-    
-    groups_sum = sum(group.get("count", 0) for group in groups)
-    is_consistent = groups_sum == total
-    
-    return {
-        "is_consistent": is_consistent,
-        "message": f"مجموع الشركات ({groups_sum}) {'=' if is_consistent else '≠'} الإجمالي ({total})",
-        "groups_sum": groups_sum,
-        "total": total,
-        "difference": abs(groups_sum - total),
-    }
 
 
 # P5-S12: تضييق نطاق النماذج المصرح لـ «فاحص» بقراءتها
@@ -270,6 +258,19 @@ def validate_model_name(model: str) -> str:
     return model_clean
 
 
+# Matches the direct company ownership used by the job reader and EOS gateway.
+# The EOS date is exposed without amounts, employee references or free text.
+_BOUNDED_FIELDS = {
+    "hr.job": {"name": RequiredField("name", "char", stored=True)},
+    "hr.end.service.benefit": {"date": RequiredField("date", "date", stored=True)},
+}
+_BOUNDED_ID = RequiredField("id", "integer")
+_BOUNDED_COMPANY = RequiredField("company_id", "many2one", "res.company", stored=True)
+BOUNDED_PAGE_LIMIT = 10
+_BOUNDED_TEXT_LIMIT = 200
+_bounded_resolver = CapabilityResolver()
+
+
 class FahasAgent:
     """
     وكيل الاستعلام والقراءة والتحقق المعتمد من Odoo (Strict Read-Only Inspection Agent).
@@ -290,17 +291,48 @@ class FahasAgent:
 
     def get_repository(self, connection_id: Optional[str] = None) -> OdooReadonlyRepository:
         """الحصول على مستودع Odoo المعتمد للقراءة المباشرة."""
-        if self._custom_repo is not None:
-            return self._custom_repo
-        
-        # استخدام دالة الجلب المعتمدة أو إنشاء مستودع جديد
+        from odoo_config_manager import OdooConnectionScopeError, resolve_odoo_connection, use_odoo_scope
+        from odoo_agent_tools import _get_repository
+
         try:
-            from odoo_agent_tools import _get_repository
-            return _get_repository(connection_id)
-        except Exception:
-            repo = OdooReadonlyRepository()
-            repo.connect()
-            return repo
+            scope = resolve_odoo_connection(connection_id)
+            if self._custom_repo is not None:
+                if scope.connection_id != "default":
+                    raise OdooConnectionScopeError("المستودع المخصص لا يخص الاتصال المحدد.")
+                return self._custom_repo
+            with use_odoo_scope(scope):
+                return _get_repository(connection_id)
+        except OdooConnectionScopeError as exc:
+            raise FahasSecurityError(str(exc)) from exc
+
+    @staticmethod
+    def _read_company(repo, company_id=None):
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        if scope is not None and scope.company_id is not None:
+            if company_id is not None and company_id != scope.company_id:
+                raise FahasSecurityError("المنشأة المطلوبة لا تطابق نطاق العملية.")
+            company_id = scope.company_id
+        if company_id is not None and company_id not in repo.get_company_ids():
+            raise FahasSecurityError("المنشأة المختارة غير متاحة لهذا الحساب.")
+        return company_id
+
+    @staticmethod
+    def _company_domain(model, domain, company_id):
+        if company_id is None:
+            return domain
+        if model == "res.company":
+            field = "id"
+        elif model == "hr.attendance":
+            field = "employee_id.company_id"
+        elif model in {"hr.employee", "hr.department", "hr.job", "hr.contract", "hr.version", "hr.leave", "hr.payslip", "hr.applicant", "res.partner"}:
+            field = "company_id"
+        else:
+            # Odoo still applies its own record rules under the narrowed company context.
+            return domain
+        condition = (field, "=", company_id)
+        return ["&", condition, *domain] if domain else [condition]
 
     def execute_query_task(self, task_type: str, params: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -336,6 +368,7 @@ class FahasAgent:
                 domain=p.get("domain"),
                 include_archived=p.get("include_archived", False),
                 connection_id=p.get("connection_id"),
+                company_id=p.get("company_id"),
             ),
             "search_records": lambda p: self.search_records(
                 model=p.get("model", ""),
@@ -353,16 +386,18 @@ class FahasAgent:
                 ids=p.get("ids", []),
                 fields=p.get("fields"),
                 connection_id=p.get("connection_id"),
+                company_id=p.get("company_id"),
             ),
             "inspect_employee": lambda p: self.inspect_employee(
-                employee_query=p.get("query", ""),
+                employee_query=p.get("query") or p.get("name_or_id", ""),
                 limit=p.get("limit", 20),
                 connection_id=p.get("connection_id"),
+                company_id=p.get("company_id"),
             ),
             "inspect_references": lambda p: self.inspect_references(
-                company_val=p.get("company"),
-                department_val=p.get("department"),
-                job_val=p.get("job"),
+                company_val=p.get("company_val", p.get("company")),
+                department_val=p.get("department_val", p.get("department")),
+                job_val=p.get("job_val", p.get("job")),
                 connection_id=p.get("connection_id"),
             ),
         }
@@ -378,12 +413,18 @@ class FahasAgent:
     # -------------------------------------------------------------------------
     def list_connections(self) -> List[Dict[str, Any]]:
         """استعراض اتصالات Odoo المتاحة والمصرح بها."""
+        from agents.tool_registry import tool_failure
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        connection_id = scope.connection_id if scope is not None else "default"
+        display_name = "الاتصال الأساسي بنظام Odoo" if connection_id == "default" else "اتصال Odoo المحدد"
         try:
             repo = self.get_repository()
             return [
                 {
-                    "connection_id": "default",
-                    "name": "الاتصال الأساسي بنظام Odoo",
+                    "connection_id": connection_id,
+                    "name": display_name,
                     "database": repo.db,
                     "url": repo.url,
                     "authenticated_user": repo.username,
@@ -391,13 +432,17 @@ class FahasAgent:
                     "state": "connected",
                 }
             ]
+        except FahasSecurityError:
+            raise
         except Exception as exc:
+            status, message = tool_failure(exc)
             return [
                 {
-                    "connection_id": "default",
-                    "name": "الاتصال الأساسي بنظام Odoo",
+                    "connection_id": connection_id,
+                    "name": display_name,
                     "state": "error",
-                    "error": str(exc),
+                    "status": status,
+                    "error": message,
                 }
             ]
 
@@ -405,7 +450,9 @@ class FahasAgent:
         """استعراض المنشآت والشركات المصرح بها في النظام."""
         repo = self.get_repository(connection_id)
         try:
-            return repo.get_accessible_companies()
+            company_id = self._read_company(repo)
+            companies = repo.get_accessible_companies()
+            return companies if company_id is None else [row for row in companies if row["id"] == company_id]
         except Exception as exc:
             logger.error("فاحص: فشل جلب الشركات: %s", exc)
             raise FahasExecutionError(f"فشل جلب قائمة الشركات من Odoo عبر فاحص: {exc}")
@@ -422,7 +469,7 @@ class FahasAgent:
         try:
             attrs = ["string", "type", "help", "relation", "required", "readonly"]
             fields_arg = fields if fields and isinstance(fields, list) else []
-            meta = repo._models.execute_kw(
+            meta = external_call(repo._models.execute_kw,
                 repo.db,
                 repo.uid,
                 repo.api_key,
@@ -456,50 +503,53 @@ class FahasAgent:
         assert_read_policy(domain=domain)
         repo = self.get_repository(connection_id)
 
-        query_domain = list(domain) if domain and isinstance(domain, list) else []
-
-        # تصفية الشركة إن حددها سراج
-        if company_id is not None:
-            has_company_filter = any(
-                isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "company_id"
-                for cond in query_domain
-            )
-            if not has_company_filter:
-                query_domain.append(("company_id", "=", company_id))
-
-        # معالجة المؤرشفين
-        context: Dict[str, Any] = {}
-        is_archived_query = include_archived or any(
-            isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "active"
-            for cond in query_domain
-        )
-        if is_archived_query:
-            context["active_test"] = False
+        company_id = self._read_company(repo, company_id)
+        query_domain, context = self.count_query(model_clean, domain, company_id, include_archived)
+        operation = "search_count"
 
         try:
             kwargs: Dict[str, Any] = {}
             if context:
                 kwargs["context"] = context
 
-            count = repo._models.execute_kw(
+            count = external_call(repo._models.execute_kw,
                 repo.db,
                 repo.uid,
                 repo.api_key,
                 model_clean,
-                "search_count",
+                operation,
                 [query_domain],
                 kwargs,
             )
+            if type(count) is not int or count < 0:
+                raise FahasExecutionError("استجابة تعداد السجلات غير صالحة.")
+            from count_evidence import record_count
+
+            record_count(model_clean, operation, company_id, query_domain, context, count)
             return {
                 "model": model_clean,
-                "count": int(count),
+                "count": count,
                 "domain": query_domain,
                 "company_id": company_id,
                 "context": context,
             }
+        except ExecutionStopped:
+            raise
         except Exception as exc:
-            logger.error("فاحص: فشل حساب عدد السجلات في %s: %s", model_clean, exc)
-            raise FahasExecutionError(f"فشل حساب عدد السجلات في «{model_clean}» عبر فاحص: {exc}")
+            logger.error("فاحص: فشل حساب عدد السجلات في %s: %s", model_clean, type(exc).__name__)
+            raise FahasExecutionError(f"فشل حساب عدد السجلات في «{model_clean}» عبر فاحص.") from exc
+
+    @staticmethod
+    def count_query(model, domain, company_id, include_archived=False):
+        query_domain = FahasAgent._company_domain(model, list(domain) if isinstance(domain, list) else [], company_id)
+        context = {}
+        if company_id is not None:
+            context["allowed_company_ids"] = [company_id]
+        if include_archived or any(
+            isinstance(clause, (list, tuple)) and clause and clause[0] == "active" for clause in query_domain
+        ):
+            context["active_test"] = False
+        return query_domain, context
 
     def search_records(
         self,
@@ -525,15 +575,12 @@ class FahasAgent:
             # Apply after the caller's complete domain, including prefix OR expressions.
             query_domain.extend(("name", "not ilike", marker) for marker in DISCIPLINARY_DEPARTMENT_MARKERS)
 
-        if company_id is not None:
-            has_company_filter = any(
-                isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "company_id"
-                for cond in query_domain
-            )
-            if not has_company_filter:
-                query_domain.append(("company_id", "=", company_id))
+        company_id = self._read_company(repo, company_id)
+        query_domain = self._company_domain(model_clean, query_domain, company_id)
 
         context: Dict[str, Any] = {}
+        if company_id is not None:
+            context["allowed_company_ids"] = [company_id]
         if include_archived or any(isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "active" for cond in query_domain):
             context["active_test"] = False
 
@@ -554,7 +601,7 @@ class FahasAgent:
             if context:
                 kwargs["context"] = context
 
-            records = repo._models.execute_kw(
+            records = external_call(repo._models.execute_kw,
                 repo.db,
                 repo.uid,
                 repo.api_key,
@@ -575,13 +622,152 @@ class FahasAgent:
             logger.error("فاحص: فشل البحث في سجلات %s: %s", model_clean, exc)
             raise FahasExecutionError(f"فشل البحث في سجلات «{model_clean}» عبر فاحص: {exc}")
 
+    def list_odoo_capabilities(self):
+        """Project fresh evidence for the current scope without returning schema metadata."""
+        from odoo_verified_mapping import reference_requirement, verified_mappings
+
+        scope = current_odoo_scope()
+        if scope is None or type(scope.company_id) is not int or scope.company_id < 1:
+            return {"status": "permission_denied", "items": [], "review_available": False}
+        custom = verified_mappings(scope)
+        try:
+            repository = self.get_repository(scope.connection_id)
+        except _RPC_FAILURES as exc:
+            return {"status": classify_read_failure(exc, ""), "items": [], "review_available": False}
+
+        items = []
+        for model, fields in _BOUNDED_FIELDS.items():
+            requirement = CapabilityRequirement(model, (_BOUNDED_ID, _BOUNDED_COMPANY, *fields.values()))
+            profile = _bounded_resolver.discover(requirement, scope=scope, repository=repository, use_cache=False)
+            items.append({"model": model, "fields": ["id", *fields], "kind": "confirmed", "status": profile.status})
+        for mapping in custom:
+            if mapping.uid != repository.uid:
+                continue
+            requirement = reference_requirement(mapping.model, mapping.label_field)
+            profile = _bounded_resolver.discover(requirement, scope=scope, repository=repository, use_cache=False)
+            status = profile.status
+            if status == "available" and not mapping.matches_profile(profile, repository):
+                status = "schema_drift"
+            if mapping not in verified_mappings(scope):
+                continue
+            items.append({"model": mapping.model, "fields": ["id", mapping.label_field], "kind": "verified_custom",
+                          "status": status, "revision": mapping.revision, "version": mapping.version})
+        check_execution()
+        return {"status": "available", "items": items, "review_available": False}
+
+    def read_bounded_records(
+        self, model: str, fields: list[str], limit: int = BOUNDED_PAGE_LIMIT, after_id: int = 0,
+        mapping_revision: str | None = None,
+    ) -> dict[str, Any] | CapabilityProfile:
+        """Read only the selected fields of a reviewed, company-owned model."""
+        check_execution()
+        from odoo_verified_mapping import mapping_for_model, reference_requirement
+
+        scope = current_odoo_scope()
+        allowed = _BOUNDED_FIELDS.get(model, {})
+        mapping = None
+        if not allowed:
+            mapping = mapping_for_model(scope, model)
+            if mapping is None:
+                return {"status": "capability_unavailable"}
+            if mapping.revision != mapping_revision:
+                return {"status": "schema_drift"}
+            allowed = {mapping.label_field: RequiredField(mapping.label_field, "char", stored=True)}
+        elif mapping_revision is not None:
+            raise FahasSecurityError("الإصدار مخصص للخرائط المثبتة.")
+        projection = {"id": _BOUNDED_ID, **allowed} if allowed else {}
+        if not fields or len(set(fields)) != len(fields) or any(field not in projection for field in fields):
+            raise FahasSecurityError("النموذج أو الحقول خارج سياسة القراءة المقيدة.")
+        assert_read_policy(fields=fields)
+        if type(limit) is not int or not 1 <= limit <= BOUNDED_PAGE_LIMIT:
+            raise ValueError("Invalid bounded page limit")
+        if type(after_id) is not int or not 0 <= after_id <= 2**31 - 1:
+            raise ValueError("Invalid bounded ID cursor")
+
+        requirement = CapabilityRequirement(model, (
+            _BOUNDED_ID, _BOUNDED_COMPANY, *(allowed[field] for field in fields if field != "id"),
+        ))
+        if mapping is not None:
+            requirement = reference_requirement(model, mapping.label_field)
+        if scope is None or type(scope.company_id) is not int or scope.company_id <= 0:
+            return CapabilityProfile(requirement, status="permission_denied")
+        company = scope.company_id
+        try:
+            repo = self.get_repository(scope.connection_id)
+            if mapping is not None and mapping.uid != repo.uid:
+                return {"status": "permission_denied"}
+            profile = _bounded_resolver.discover(requirement, scope=scope, repository=repo, use_cache=False)
+            if profile.status != "available":
+                return profile
+            if mapping is not None and (
+                not mapping.matches_profile(profile, repo) or mapping_for_model(scope, model) != mapping
+            ):
+                return {"status": "schema_drift"}
+            check_execution()
+            rows = repo._execute_kw(model, "search_read", [[
+                ["company_id", "=", company], ["id", ">", after_id],
+            ]], {
+                "context": {"allowed_company_ids": [company]},
+                "fields": [field.name for field in requirement.fields],
+                "limit": limit + 1,
+                "order": "id asc",
+            })
+        except _RPC_FAILURES as exc:
+            return CapabilityProfile(requirement, status=classify_read_failure(exc, model))
+
+        check_execution()
+        if mapping is not None and mapping_for_model(scope, model) != mapping:
+            return {"status": "schema_drift"}
+        if not isinstance(rows, list) or len(rows) > limit + 1:
+            return replace(profile, status="unknown")
+        records: list[dict[str, Any]] = []
+        trimmed = False
+        previous_id = after_id
+        next_after_id = None
+        for row in rows:
+            if not isinstance(row, dict):
+                return replace(profile, status="schema_incompatible")
+            owner = row.get("company_id")
+            if not isinstance(owner, (list, tuple)) or len(owner) != 2 or type(owner[0]) is not int or owner[0] != company:
+                return replace(profile, status="permission_denied")
+            row_id = row.get("id")
+            if type(row_id) is not int or not previous_id < row_id <= 2**31 - 1:
+                return replace(profile, status="schema_incompatible")
+            previous_id = row_id
+            record: dict[str, Any] = {}
+            for field in fields:
+                value = row.get(field)
+                if field != "id" and value is not False:
+                    if not isinstance(value, str):
+                        return replace(profile, status="schema_incompatible")
+                    if projection[field].type == "date":
+                        try:
+                            if date.fromisoformat(value).isoformat() != value:
+                                return replace(profile, status="schema_incompatible")
+                        except ValueError:
+                            return replace(profile, status="schema_incompatible")
+                    else:
+                        if len(records) < limit:
+                            trimmed |= len(value) > _BOUNDED_TEXT_LIMIT
+                        value = " ".join(value[:_BOUNDED_TEXT_LIMIT].splitlines())
+                record[field] = value
+            if len(records) == limit:
+                continue
+            records.append(record)
+            next_after_id = row_id
+        return {
+            "model": model,
+            "records": records,
+            "next_after_id": next_after_id if len(rows) > limit else None,
+            "truncated_fields": trimmed,
+        }
+
     def count_employee_contract_coverage(self, company_id, connection_id=None):
         """Count active employees and contract coverage without reading individual contracts."""
         repo = self.get_repository(connection_id)
+        company_id = self._read_company(repo, company_id)
         if company_id is None:
-            company_id = repo.get_default_company()["id"]
-        if company_id not in repo.get_company_ids():
-            raise FahasSecurityError("لا يمكن فحص العقود خارج المنشأة المصرح بها.")
+            company_id = self._read_company(repo, repo.get_default_company()["id"])
 
         options = {"context": {"allowed_company_ids": [company_id], "active_test": True}}
         fields = ["contract_date_start", "contract_ids", "contract_id"]
@@ -658,6 +844,7 @@ class FahasAgent:
         domain: Optional[List[Any]] = None,
         include_archived: bool = False,
         connection_id: Optional[str] = None,
+        company_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         حساب عدد السجلات مجمعة حسب الحقل المحدد (company_id افتراضياً).
@@ -668,10 +855,14 @@ class FahasAgent:
         assert_read_policy(domain=domain, groupby_field=groupby_field)
         repo = self.get_repository(connection_id)
 
-        query_domain = list(domain) if domain and isinstance(domain, list) else []
+        selected_company = self._read_company(repo, company_id)
+        query_domain = list(domain) if isinstance(domain, list) else []
+        query_domain = self._company_domain(model_clean, query_domain, selected_company)
 
         # معالجة المؤرشفين
         context: Dict[str, Any] = {}
+        if selected_company is not None:
+            context["allowed_company_ids"] = [selected_company]
         is_archived_query = include_archived or any(
             isinstance(cond, (list, tuple)) and len(cond) >= 1 and cond[0] == "active"
             for cond in query_domain
@@ -687,7 +878,7 @@ class FahasAgent:
             # محاولة formatted_read_group أولاً (Odoo 19+)
             groups = []
             try:
-                groups = repo._models.execute_kw(
+                groups = external_call(repo._models.execute_kw,
                     repo.db,
                     repo.uid,
                     repo.api_key,
@@ -698,7 +889,7 @@ class FahasAgent:
                 )
             except Exception:
                 # العودة إلى read_group التقليدي
-                groups = repo._models.execute_kw(
+                groups = external_call(repo._models.execute_kw,
                     repo.db,
                     repo.uid,
                     repo.api_key,
@@ -717,21 +908,21 @@ class FahasAgent:
                     # group["company_id"] قد يكون tuple (id, name) أو int أو False
                     company_info = group.get("company_id")
                     if isinstance(company_info, (list, tuple)) and len(company_info) >= 2:
-                        company_id = company_info[0]
+                        group_id = company_info[0]
                         company_name = company_info[1]
                     elif isinstance(company_info, int):
-                        company_id = company_info
-                        company_name = f"Company {company_id}"
+                        group_id = company_info
+                        company_name = f"Company {group_id}"
                     else:
-                        company_id = None
+                        group_id = None
                         company_name = "بدون شركة"
                 else:
-                    company_id = group.get(groupby_field)
-                    company_name = str(company_id)
+                    group_id = group.get(groupby_field)
+                    company_name = str(group_id)
 
                 count = group.get("__count", group.get(f"{groupby_field}_count", 0))
-                company_counts[company_id] = {
-                    "id": company_id,
+                company_counts[group_id] = {
+                    "id": group_id,
                     "name": company_name,
                     "count": int(count)
                 }
@@ -739,9 +930,11 @@ class FahasAgent:
 
             # إضافة الشركات المفقودة بالصفر (إذا كان groupby_field هو company_id)
             if groupby_field == "company_id":
-                all_companies = self.list_companies(connection_id)
+                all_companies = repo.get_accessible_companies()
+                if selected_company is not None:
+                    all_companies = [row for row in all_companies if row["id"] == selected_company]
                 for company in all_companies:
-                    company_id = company.get("id")
+                    company_id = company["id"]
                     if company_id not in company_counts:
                         company_counts[company_id] = {
                             "id": company_id,
@@ -768,6 +961,7 @@ class FahasAgent:
         ids: List[int],
         fields: Optional[List[str]] = None,
         connection_id: Optional[str] = None,
+        company_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """قراءة تفاصيل سجلات محددة بأرقام معرفاتها عبر read."""
         model_clean = validate_model_name(model)
@@ -783,15 +977,23 @@ class FahasAgent:
             safe_fields = default_read_fields(model_clean)
         assert_read_policy(fields=safe_fields)
 
+        company_id = self._read_company(repo, company_id)
+        method = "read"
+        arguments = [clean_ids]
+        options: Dict[str, Any] = {"fields": safe_fields}
+        if company_id is not None:
+            method = "search_read"
+            arguments = [self._company_domain(model_clean, [("id", "in", clean_ids)], company_id)]
+            options["context"] = {"allowed_company_ids": [company_id], "active_test": False}
         try:
-            records = repo._models.execute_kw(
+            records = external_call(repo._models.execute_kw,
                 repo.db,
                 repo.uid,
                 repo.api_key,
                 model_clean,
-                "read",
-                [clean_ids],
-                {"fields": safe_fields},
+                method,
+                arguments,
+                options,
             )
             records = enrich_records_with_aliases(strip_forbidden_keys(records))
             return {
@@ -811,11 +1013,17 @@ class FahasAgent:
         employee_query: str,
         limit: int = 20,
         connection_id: Optional[str] = None,
+        company_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """البحث الشامل والتحقق من سجل الموظف في Odoo بالاسم أو المعرف أو البريد."""
         repo = self.get_repository(connection_id)
+        selected_company = self._read_company(repo, company_id)
         try:
-            return repo.search_employee_candidates(employee_query, limit=limit)
+            if selected_company is None:
+                return strip_forbidden_keys(repo.search_employee_candidates(employee_query, limit=limit))
+            return strip_forbidden_keys(repo.search_employee_candidates(
+                employee_query, limit=limit, company_id=selected_company
+            ))
         except Exception as exc:
             logger.error("فاحص: فشل فحص الموظف: %s", exc)
             raise FahasExecutionError(f"فشل فحص بيانات الموظف عبر فاحص: {exc}")
@@ -834,7 +1042,9 @@ class FahasAgent:
         repo = self.get_repository(connection_id)
         try:
             companies = repo.get_accessible_companies()
-            company_ids = repo.get_company_ids()
+            selected_company = self._read_company(repo)
+            company_ids = [selected_company] if selected_company is not None else repo.get_company_ids()
+            companies = [c for c in companies if c["id"] in company_ids]
             departments = repo.get_departments(company_ids=company_ids)
             jobs = repo.get_jobs(company_ids=company_ids)
 
@@ -897,6 +1107,7 @@ class FahasAgent:
     ) -> List[Dict[str, Any]]:
         """استرجاع قائمة الأقسام من Odoo."""
         repo = self.get_repository(connection_id)
+        company_id = self._read_company(repo, company_id)
         if company_id is not None:
             company_ids = [company_id]
         return [
@@ -908,10 +1119,13 @@ class FahasAgent:
         self,
         company_ids: Optional[List[int]] = None,
         connection_id: Optional[str] = None,
+        *,
+        company_id: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """استرجاع قائمة الوظائف من Odoo."""
         repo = self.get_repository(connection_id)
-        return repo.get_jobs(company_ids=company_ids)
+        selected_company = self._read_company(repo, company_id)
+        return repo.get_jobs(company_ids=[selected_company] if selected_company is not None else company_ids)
 
     def verify_record_status(
         self,
@@ -969,19 +1183,23 @@ class FahasAgent:
                     include_archived=True,
                     connection_id=connection_id,
                 )
-                count = res.get("count", -1)
+                count = res.get("count")
+                if type(count) is not int or count < 0:
+                    return {"verified": False, "state": "inconclusive"}
                 if count == 0:
                     return {"verified": True, "state": "deleted"}
                 return {"verified": False, "state": "still_exists", "count": count}
 
             return {"verified": False, "state": "unknown_expected_state"}
 
+        except ExecutionStopped:
+            raise
         except Exception as exc:
-            logger.warning("فاحص: تعذر التحقق المستقل من حالة السجل %s: %s", record_id, exc)
+            logger.warning("فاحص: تعذر التحقق المستقل من حالة السجل %s: %s", record_id, type(exc).__name__)
             return {
                 "verified": False,
                 "state": "inconclusive",
-                "error": str(exc),
+                "error": type(exc).__name__,
                 "message": "نتيجة التحقق غير محسومة بسبب تعذر الاتصال أو نقص الصلاحيات؛ لا يمكن إعلان النجاح.",
             }
 

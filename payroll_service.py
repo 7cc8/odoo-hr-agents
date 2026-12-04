@@ -20,6 +20,9 @@
 
 from __future__ import annotations
 
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+from execution_control import execution_scope
+
 import os
 import json
 import uuid
@@ -27,7 +30,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_payroll_write_gateway import OdooPayrollWriteGateway
 from eos_service import detect_employee_nationality
 from contract_service import (
@@ -115,9 +120,10 @@ class PayslipExecutionResult:
     employee_name: str
     gross_wage: float
     net_wage: float
-    readback_verified: bool
+    readback_verified: bool | None
     message_ar: str
     audit_logged: bool
+    execution_status: str | None = None
 
 
 @dataclass
@@ -249,6 +255,7 @@ class PayrollService:
         other_deductions: float = 0.0,
         struct_id: Optional[int] = None,
         explicit_is_saudi: Optional[bool] = None,
+        state: str = "draft",
     ) -> PayslipDryRunResult:
         """
         تدقيق وفحص مسير وقسيمة الراتب تجريبياً (Dry-Run) والتحقق من سقف الاستقطاعات والتأمينات.
@@ -367,6 +374,8 @@ class PayrollService:
 
         if is_valid:
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
+                "_state": state,
                 "employee_id": employee_id,
                 "employee_name": emp_name,
                 "date_from": d_from,
@@ -417,6 +426,7 @@ class PayrollService:
             can_proceed=is_valid,
         )
 
+    @execution_scope()
     def apply_payslip(
         self,
         approval_token: str,
@@ -452,7 +462,7 @@ class PayrollService:
                 audit_logged=False,
             )
 
-        pending = self._pending_approvals.pop(approval_token, None)
+        pending = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo, expected_state=state)
         if not pending:
             return PayslipExecutionResult(
                 success=False,
@@ -469,8 +479,18 @@ class PayrollService:
         emp_id = pending["employee_id"]
         emp_name = pending["employee_name"]
 
-        try:
-            pid = self.write_gateway.create_payslip(
+        expected = {
+            "employee_id": emp_id, "date_from": pending["date_from"], "date_to": pending["date_to"],
+            "basic_wage": float(pending["basic_wage"]), "gross_wage": float(pending["gross_wage"]),
+            "net_wage": float(pending["net_wage"]), "state": state,
+            "discipline_amount": float(pending.get("discipline_amount", 0.0)),
+            "installment_employee_loan": float(pending.get("loan_installment", 0.0)),
+        }
+        if pending.get("struct_id"):
+            expected["struct_id"] = pending["struct_id"]
+
+        pid, evidence, _ = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.create_payslip(
                 employee_id=emp_id,
                 date_from=pending["date_from"],
                 date_to=pending["date_to"],
@@ -481,49 +501,32 @@ class PayrollService:
                 installment_employee_loan=pending.get("loan_installment", 0.0),
                 struct_id=pending.get("struct_id"),
                 state=state,
-            )
+            ),
+            self.write_gateway.read_payslip, expected,
+        )
 
-            # التحقق المستقل بعد الكتابة (Readback Verification)
-            read_back = self.write_gateway.read_payslip(pid)
-            readback_ok = bool(read_back and read_back.get("id") == pid)
+        audit_entry = {
+            "event": "payslip_created",
+            "payslip_id": pid,
+            "employee_id": emp_id,
+            "requested_state": state,
+            **evidence,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        audit_logged = self._write_audit_log(audit_entry)
 
-            audit_entry = {
-                "event": "payslip_created",
-                "payslip_id": pid,
-                "employee_id": emp_id,
-                "employee_name": emp_name,
-                "gross_wage": pending["gross_wage"],
-                "net_wage": pending["net_wage"],
-                "state": state,
-                "readback_verified": readback_ok,
-                "approval_token": approval_token,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-            self._write_audit_log(audit_entry)
-
-            return PayslipExecutionResult(
-                success=True,
-                payslip_id=pid,
-                employee_id=emp_id,
-                employee_name=emp_name,
-                gross_wage=pending["gross_wage"],
-                net_wage=pending["net_wage"],
-                readback_verified=readback_ok,
-                message_ar=f"تم إنشاء واعتماد قسيمة راتب الموظف '{emp_name}' بنجاح في Odoo برقم #{pid}.",
-                audit_logged=True,
-            )
-        except Exception as exc:
-            return PayslipExecutionResult(
-                success=False,
-                payslip_id=None,
-                employee_id=emp_id,
-                employee_name=emp_name,
-                gross_wage=pending.get("gross_wage", 0.0),
-                net_wage=pending.get("net_wage", 0.0),
-                readback_verified=False,
-                message_ar=f"فشل إنشاء قسيمة الراتب في Odoo: {exc}",
-                audit_logged=False,
-            )
+        return PayslipExecutionResult(
+            success=evidence["readback_verified"] is True,
+            payslip_id=pid,
+            employee_id=emp_id,
+            employee_name=emp_name,
+            gross_wage=pending["gross_wage"],
+            net_wage=pending["net_wage"],
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم إنشاء واعتماد قسيمة راتب الموظف '{emp_name}' بنجاح في Odoo برقم #{pid}."),
+            audit_logged=audit_logged,
+        )
 
     def generate_wps_sif(
         self,
@@ -574,10 +577,14 @@ class PayrollService:
             message_ar=f"تم توليد ملف مسير حماية الأجور WPS ({filename}) لعدد {count} موظفاً بإجمالي {total_net:,.2f} ر.س.",
         )
 
-    def _write_audit_log(self, entry: Dict[str, Any]) -> None:
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
         try:
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+
+                entry = {**entry, **scoped_specialist_audit_metadata(self.readonly_repo)}
+                f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
+            return True
         except Exception:
-            pass
+            return False

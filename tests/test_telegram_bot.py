@@ -1,3 +1,4 @@
+import os
 import json
 import tempfile
 import unittest
@@ -5,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch, MagicMock
 
 import telegram_bot
+from bot.domain_wizards import odoo_wizard_state, scoped_record_button
 from openpyxl import Workbook
 
 
@@ -23,6 +25,12 @@ def create_sample_xlsx(path: Path):
 class TelegramBotTests(unittest.TestCase):
 
     def setUp(self):
+        # The repository validates configuration even with its RPC methods mocked.
+        profile = {"url": "https://telegram.example.invalid", "db": "fixture-db",
+                   "username": "fixture-user", "api_key": "fixture-key"}
+        config_mock = patch("odoo_config_manager.get_active_odoo_config", return_value=profile)
+        config_mock.start()
+        self.addCleanup(config_mock.stop)
         self.tmpdir = Path(tempfile.mkdtemp())
         telegram_bot.PENDING_CONFIRMATIONS.clear()
 
@@ -48,7 +56,13 @@ class TelegramBotTests(unittest.TestCase):
 
     @patch("dry_run_report.OdooReadonlyRepository")
     def test_handle_excel_document_runs_dry_run_and_sends_button(self, mock_repo_cls):
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.tmpdir)
+        with_upload_dir = patch("bot.media_handlers.UPLOAD_DIR", self.tmpdir)
+        with_upload_dir.start()
+        self.addCleanup(with_upload_dir.stop)
         mock_repo = MagicMock()
+        mock_repo.get_default_company.return_value = {"id": 15}
         mock_repo.get_session_info.return_value = {
             "odoo_url": "https://example.odoo.com",
             "odoo_db": "test_db",
@@ -67,7 +81,7 @@ class TelegramBotTests(unittest.TestCase):
         create_sample_xlsx(xlsx_path)
 
         mock_bot = MagicMock()
-        mock_bot.download_file.side_effect = lambda fid, dst: dst.write_bytes(xlsx_path.read_bytes()) and True
+        mock_bot.download_file.side_effect = lambda fid, dst, *, max_bytes: dst.write_bytes(xlsx_path.read_bytes()) and True
 
         telegram_bot.handle_excel_document(
             mock_bot, chat_id=123, user_id=456, user_name="خالد",
@@ -97,6 +111,14 @@ class TelegramBotTests(unittest.TestCase):
 
     # Section 5.1: Button click requires written confirmation "تأكيد"
     def test_handle_approval_callback_requests_written_confirmation(self):
+        prior_directory = Path.cwd()
+        self.addCleanup(os.chdir, prior_directory)
+        os.chdir(self.tmpdir)
+        preview = Path("output/run_abc")
+        preview.mkdir(parents=True)
+        (preview / "telegram_session.json").write_text(json.dumps({
+            "user_id": "456", "chat_id": "123", "preview_hash": "displayed-preview", "company_id": 71,
+        }), encoding="utf-8")
         mock_bot = MagicMock()
         telegram_bot.handle_approval_callback(
             mock_bot, chat_id=123, user_id=456, user_name="خالد",
@@ -106,7 +128,9 @@ class TelegramBotTests(unittest.TestCase):
         mock_bot.edit_message_text.assert_called_once()
         self.assertIn("تأكيد", mock_bot.edit_message_text.call_args[0][2])
         self.assertIn("123", telegram_bot.PENDING_CONFIRMATIONS)
-        self.assertEqual(telegram_bot.PENDING_CONFIRMATIONS["123"]["run_id"], "run_abc")
+        pending = telegram_bot.PENDING_CONFIRMATIONS["123"]
+        self.assertEqual(pending["run_id"], "run_abc")
+        self.assertEqual(pending["preview_hash"], "displayed-preview")
 
     # Section 5.2: Bot calls backend API rather than writer directly
     @patch("urllib.request.urlopen")
@@ -123,13 +147,15 @@ class TelegramBotTests(unittest.TestCase):
         mock_bot = MagicMock()
         telegram_bot.execute_via_backend_api(
             mock_bot, chat_id=123, user_id=456, user_name="خالد",
-            run_id="run_abc", reply_to_msg_id=50
+            run_id="run_abc", reply_to_msg_id=50, preview_hash="displayed-preview", company_id=71
         )
 
         mock_urlopen.assert_called_once()
         req = mock_urlopen.call_args[0][0]
         self.assertIn("/api/approve-and-execute", req.full_url)
         self.assertEqual(req.headers.get("X-api-key"), "unit-test-write-token")
+        self.assertEqual(json.loads(req.data)["preview_hash"], "displayed-preview")
+        self.assertEqual(json.loads(req.data)["company_id"], 71)
     def test_main_menu_keyboard_has_wizard_button(self):
         kb = telegram_bot.get_main_menu_keyboard()
         buttons = [btn for row in kb["inline_keyboard"] for btn in row]
@@ -263,12 +289,13 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_leave"
-        telegram_bot.ACTIVE_LEAVE_WIZARDS[chat_id] = {
-            "mode": "request",
-            "step": "dates",
-            "employee_id": 100,
-            "holiday_status_id": 1
-        }
+        telegram_bot.ACTIVE_LEAVE_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="request",
+            step="dates",
+            employee_id=100,
+            holiday_status_id=1,
+            user_id="999"
+        )
 
         handled = telegram_bot.handle_leave_wizard_step(
             mock_bot, chat_id, 999, "سعد", "2026-10-15 2026-10-18", 1
@@ -331,13 +358,14 @@ class TelegramBotTests(unittest.TestCase):
         self.assertIn("180.00 ساعة", text)
         self.assertIn("250.00 ر.س", text)
 
-    def test_handle_attendance_wizard_step_checkin_requires_written_confirm(self):
+    @patch("odoo_readonly_repository.OdooReadonlyRepository.search_employee_candidates", return_value=[{"id": 105}])
+    def test_handle_attendance_wizard_step_checkin_requires_written_confirm(self, _search):
         mock_bot = MagicMock()
         chat_id = "test_chat_att"
-        telegram_bot.ACTIVE_ATTENDANCE_WIZARDS[chat_id] = {
-            "mode": "checkin_input",
-            "user_id": "u123"
-        }
+        telegram_bot.ACTIVE_ATTENDANCE_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="checkin_input",
+            user_id="u123"
+        )
 
         handled = telegram_bot.handle_attendance_wizard_step(
             mock_bot, chat_id, "u123", "فيصل", "105", 1
@@ -376,12 +404,12 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_att_ot"
-        telegram_bot.ACTIVE_ATTENDANCE_WIZARDS[chat_id] = {
-            "mode": "overtime",
-            "step": "times",
-            "employee_id": 105,
-            "user_id": "u123"
-        }
+        telegram_bot.ACTIVE_ATTENDANCE_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="overtime",
+            step="times",
+            employee_id=105,
+            user_id="u123"
+        )
 
         handled = telegram_bot.handle_attendance_wizard_step(
             mock_bot, chat_id, "u123", "فيصل", "2026-10-06 08:00 18:30", 1
@@ -467,12 +495,12 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_disc_wiz"
-        telegram_bot.ACTIVE_DISCIPLINARY_WIZARDS[chat_id] = {
-            "mode": "action",
-            "step": "details",
-            "employee_id": 110,
-            "user_id": "u444"
-        }
+        telegram_bot.ACTIVE_DISCIPLINARY_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="action",
+            step="details",
+            employee_id=110,
+            user_id="u444"
+        )
 
         handled = telegram_bot.handle_disciplinary_wizard_step(
             mock_bot, chat_id, "u444", "طلال", "2026-10-06 1 تأخر متكرر", 1
@@ -571,11 +599,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_eos_wiz"
-        telegram_bot.ACTIVE_EOS_WIZARDS[chat_id] = {
-            "mode": "calc_details",
-            "employee_id": 115,
-            "user_id": "u555"
-        }
+        telegram_bot.ACTIVE_EOS_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="calc_details",
+            employee_id=115,
+            user_id="u555"
+        )
 
         handled = telegram_bot.handle_eos_wizard_step(
             mock_bot, chat_id, "u555", "عبدالعزيز", "9000 إنهاء 0", 1
@@ -660,11 +688,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_gr_wiz"
-        telegram_bot.ACTIVE_GR_WIZARDS[chat_id] = {
-            "mode": "gr_details",
-            "employee_id": 119,
-            "user_id": "u666"
-        }
+        telegram_bot.ACTIVE_GR_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="gr_details",
+            employee_id=119,
+            user_id="u666"
+        )
 
         handled = telegram_bot.handle_gr_wizard_step(
             mock_bot, chat_id, "u666", "طارق", "تجديد إقامة", 1
@@ -773,11 +801,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_app_wiz"
-        telegram_bot.ACTIVE_APPRAISAL_WIZARDS[chat_id] = {
-            "mode": "appraisal_details",
-            "employee_id": 126,
-            "user_id": "u777"
-        }
+        telegram_bot.ACTIVE_APPRAISAL_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="appraisal_details",
+            employee_id=126,
+            user_id="u777"
+        )
 
         handled = telegram_bot.handle_appraisal_wizard_step(
             mock_bot, chat_id, "u777", "سالم", "92 88 annual", 1
@@ -883,11 +911,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_loan_wiz"
-        telegram_bot.ACTIVE_LOAN_WIZARDS[chat_id] = {
-            "mode": "loan_details",
-            "employee_id": 140,
-            "user_id": "u888"
-        }
+        telegram_bot.ACTIVE_LOAN_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="loan_details",
+            employee_id=140,
+            user_id="u888"
+        )
 
         handled = telegram_bot.handle_loan_wizard_step(
             mock_bot, chat_id, "u888", "طلال", "6000 6 1000", 1
@@ -1012,11 +1040,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_recruit_wiz"
-        telegram_bot.ACTIVE_RECRUITMENT_WIZARDS[chat_id] = {
-            "mode": "recruit_details",
-            "job_id": 23,
-            "user_id": "u999"
-        }
+        telegram_bot.ACTIVE_RECRUITMENT_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="recruit_details",
+            job_id=23,
+            user_id="u999"
+        )
 
         handled = telegram_bot.handle_recruitment_wizard_step(
             mock_bot, chat_id, "u999", "ياسر", "ياسر_العتيبي saudi 12000 1098765432", 1
@@ -1133,11 +1161,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_contract_wiz"
-        telegram_bot.ACTIVE_CONTRACT_WIZARDS[chat_id] = {
-            "mode": "contract_details",
-            "employee_id": 101,
-            "user_id": "u888"
-        }
+        telegram_bot.ACTIVE_CONTRACT_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="contract_details",
+            employee_id=101,
+            user_id="u888"
+        )
 
         handled = telegram_bot.handle_contract_wizard_step(
             mock_bot, chat_id, "u888", "طلال", "12000 3000 1200", 1
@@ -1253,11 +1281,11 @@ class TelegramBotTests(unittest.TestCase):
 
         mock_bot = MagicMock()
         chat_id = "test_chat_payroll_wiz"
-        telegram_bot.ACTIVE_PAYROLL_WIZARDS[chat_id] = {
-            "mode": "payroll_details",
-            "employee_id": 101,
-            "user_id": "u777"
-        }
+        telegram_bot.ACTIVE_PAYROLL_WIZARDS[chat_id] = odoo_wizard_state(
+            mode="payroll_details",
+            employee_id=101,
+            user_id="u777"
+        )
 
         handled = telegram_bot.handle_payroll_wizard_step(
             mock_bot, chat_id, "u777", "طلال", "1000 0", 1
@@ -1710,8 +1738,8 @@ class TelegramBotTests(unittest.TestCase):
         self.assertIn("وجدنا (2) موظفين يطابقون «القحطاني»", sent_args[1])
         kb = sent_kwargs["reply_markup"]["inline_keyboard"]
         self.assertEqual(len(kb), 3)  # 2 employees + 1 cancel button
-        self.assertEqual(kb[0][0]["callback_data"], "wiz_emp:leave_bal:147")
-        self.assertEqual(kb[1][0]["callback_data"], "wiz_emp:leave_bal:13")
+        self.assertEqual(kb[0][0]["callback_data"], scoped_record_button("wiz_emp:leave_bal:147"))
+        self.assertEqual(kb[1][0]["callback_data"], scoped_record_button("wiz_emp:leave_bal:13"))
         self.assertEqual(kb[2][0]["callback_data"], "menu:leaves")
 
     @patch("odoo_readonly_repository.OdooReadonlyRepository.search_employee_candidates")
@@ -1730,6 +1758,10 @@ class TelegramBotTests(unittest.TestCase):
     @patch("telegram_bot.show_employee_leaves_balance")
     def test_handle_callback_dispatch_wiz_emp(self, mock_show_bal):
         mock_bot = MagicMock()
+        telegram_bot.ACTIVE_LEAVE_WIZARDS["1234"] = odoo_wizard_state(
+            mode="balance", user_id="5678", candidate_picker="leave_bal", candidate_ids=[147],
+        )
+        self.addCleanup(telegram_bot.ACTIVE_LEAVE_WIZARDS.pop, "1234", None)
         telegram_bot.handle_callback_dispatch(
             bot=mock_bot,
             chat_id=1234,
@@ -1737,7 +1769,7 @@ class TelegramBotTests(unittest.TestCase):
             user_name="سالم",
             msg_id=10,
             cq_id="cq_99",
-            data="wiz_emp:leave_bal:147",
+            data=scoped_record_button("wiz_emp:leave_bal:147"),
         )
         mock_bot.answer_callback_query.assert_called_with("cq_99")
         mock_show_bal.assert_called_once_with(mock_bot, 1234, 147)

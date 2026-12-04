@@ -26,6 +26,7 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from fahas_service import (
+    BOUNDED_PAGE_LIMIT,
     FahasAgent,
     FahasExecutionError,
     FahasSecurityError,
@@ -35,6 +36,7 @@ from fahas_service import (
     validate_model_name,
 )
 from odoo_readonly_repository import OdooReadonlyRepository, OdooReadonlyRepositoryError
+from odoo_verified_mapping import CUSTOM_MODEL_PATTERN, REFERENCE_FIELDS
 
 logger = logging.getLogger("odoo_agent_tools")
 
@@ -46,7 +48,11 @@ _validate_model_name = validate_model_name
 
 def _get_repository(connection_id: Optional[str] = None) -> OdooReadonlyRepository:
     """جلب مستودع القراءة الأساسي المستخدم لدى فاحص (يدعم التعديل أثناء الاختبارات mock)."""
-    repo = OdooReadonlyRepository()
+    from odoo_config_manager import resolve_odoo_connection
+
+    scope = resolve_odoo_connection(connection_id)
+    repo = OdooReadonlyRepository(**scope.require_credentials())
+    repo._connection_id = scope.connection_id
     repo.connect()
     return repo
 
@@ -54,6 +60,40 @@ def _get_repository(connection_id: Optional[str] = None) -> OdooReadonlyReposito
 # =============================================================================
 # 1. دوال تفويض مهام الاستعلام والقراءة حصرياً إلى وكيل «فاحص»
 # =============================================================================
+
+def list_odoo_capabilities():
+    return get_fahas_agent().list_odoo_capabilities()
+
+
+def read_bounded_records(
+    model: str, fields: list[str], limit: int = BOUNDED_PAGE_LIMIT, after_id: int = 0,
+    mapping_revision: str | None = None,
+):
+    return get_fahas_agent().read_bounded_records(model, fields, limit, after_id, mapping_revision)
+
+
+BOUNDED_READ_PARAMETERS = {
+    "properties": {
+        "model": {
+            "type": "string",
+            "anyOf": [
+                {"enum": ["hr.job", "hr.end.service.benefit"]},
+                {"pattern": CUSTOM_MODEL_PATTERN},
+            ],
+        },
+        "fields": {
+            "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
+            "items": {"type": "string", "enum": ["id", "date", *REFERENCE_FIELDS]},
+        },
+        "limit": {"type": "integer", "minimum": 1, "maximum": BOUNDED_PAGE_LIMIT},
+        "after_id": {"type": "integer", "minimum": 0, "maximum": 2**31 - 1},
+        "mapping_revision": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    },
+    "required": ["model", "fields"],
+    "if": {"properties": {"model": {"pattern": CUSTOM_MODEL_PATTERN}}},
+    "then": {"required": ["mapping_revision"]},
+}
+
 
 def list_connections() -> List[Dict[str, Any]]:
     """استعراض الاتصالات المتاحة والمصرح بها بقاعدة بيانات Odoo عبر فاحص."""
@@ -125,6 +165,7 @@ def read_records(
     ids: List[int],
     fields: Optional[List[str]] = None,
     connection_id: Optional[str] = None,
+    company_id: Optional[int] = None,
 ) -> Dict[str, Any]:
     """قراءة تفاصيل سجلات محددة بأرقام معرفاتها عبر read بواسطة وكيل فاحص."""
     return get_fahas_agent().read_records(
@@ -132,6 +173,7 @@ def read_records(
         ids=ids,
         fields=fields,
         connection_id=connection_id,
+        company_id=company_id,
     )
 
 
@@ -208,7 +250,7 @@ SERAJ_ODOO_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     "domain": {
                         "type": "array",
                         "description": "شروط التصفية بتنسيق Odoo Domain (مثل: [['active', '=', True]])",
-                        "items": {"type": "array"},
+                        "items": {"anyOf": [{"type": "array"}, {"enum": ["&", "|", "!"]}]},
                     },
                     "company_id": {
                         "type": "integer",
@@ -242,7 +284,7 @@ SERAJ_ODOO_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     "domain": {
                         "type": "array",
                         "description": "شروط البحث كـ Odoo Domain (مثل: [['name', 'ilike', 'أحمد']])",
-                        "items": {"type": "array"},
+                        "items": {"anyOf": [{"type": "array"}, {"enum": ["&", "|", "!"]}]},
                     },
                     "fields": {
                         "type": "array",
@@ -251,10 +293,13 @@ SERAJ_ODOO_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                     },
                     "limit": {
                         "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
                         "description": "الحد الأقصى للسجلات المرجعة (الافتراضي 15، والحد الأقصى 50)",
                     },
                     "offset": {
                         "type": "integer",
+                        "minimum": 0,
                         "description": "إزاحة النتائج للصفحات المتتالية",
                     },
                     "order": {
@@ -300,6 +345,7 @@ SERAJ_ODOO_TOOLS_SCHEMA: List[Dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "قائمة الحقول المراد قراءتها (مثل: ['id', 'name', 'department_id', 'job_id'])",
                     },
+                    "company_id": {"type": "integer", "description": "معرف الشركة"},
                     "connection_id": {
                         "type": "string",
                         "description": "معرف الاتصال الاختياري",
@@ -352,12 +398,15 @@ def execute_tool_call(tool_name: str, arguments: Dict[str, Any]) -> Dict[str, An
     - الأدوات القانونية ونظام العمل -> وكيل التدقيق «مدقق» (Mudaqqiq).
     - أدوات قراءة واستعلام Odoo -> وكيل الفحص «فاحص» (Fahas).
     """
-    if tool_name == "consult_mudaqqiq_labor_law":
-        from agents.mudaqqiq_agent import get_mudaqqiq_agent
-        mudaqqiq = get_mudaqqiq_agent()
-        topic = arguments.get("topic") or arguments.get("query") or ""
-        art_num = arguments.get("article_number")
-        return mudaqqiq.consult_labor_law(query=topic, article_number=art_num)
+    from agents.tool_registry import ToolRegistry
 
-    fahas = get_fahas_agent()
-    return fahas.execute_query_task(tool_name, arguments)
+    if any(operation in tool_name.lower() for operation in FORBIDDEN_OPERATIONS):
+        raise OdooToolSecurityError("فاحص مختص بالقراءة فقط.")
+    try:
+        return ToolRegistry.get_instance().execute_tool(
+            tool_name, "seraj", arguments, read_only=True,
+        )
+    except PermissionError as exc:
+        if isinstance(exc, OdooToolSecurityError):
+            raise
+        raise OdooToolSecurityError(str(exc)) from exc

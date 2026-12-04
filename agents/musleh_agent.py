@@ -456,10 +456,14 @@ class MuslehAgent(BaseAgent):
         if not any(fields.values()):
             return {"status": "no_references"}
         try:
-            return ToolRegistry.get_instance().execute_tool("inspect_references", "musleh", {
+            params = {
                 "company_val": fields.get("company"), "department_val": fields.get("department"),
                 "job_val": fields.get("job"), "connection_id": assessment["connection_id"],
-            })
+            }
+            return ToolRegistry.get_instance().execute_tool(
+                "inspect_references", "musleh", {key: value for key, value in params.items() if value is not None},
+                read_only=True,
+            )
         except Exception as exc:
             logger.warning("Could not verify Musleh references: %s", exc)
             return {"status": "unavailable"}

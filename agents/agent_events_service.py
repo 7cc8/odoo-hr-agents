@@ -72,7 +72,8 @@ def emit_agent_event(
     
     try:
         with open(event_file, "a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False) + "\n")
+            from agent_events_service import mask_audit_secrets
+            f.write(json.dumps(mask_audit_secrets(event), ensure_ascii=False) + "\n")
         
         logger.debug(f"Agent event emitted: {agent} - {action} - {status}")
     except Exception as exc:

@@ -31,7 +31,7 @@ import re
 def client():
     """Create test client for web service."""
     from web_service import app
-    return TestClient(app)
+    return TestClient(app, headers={"X-API-Key": "unit-test-write-token"})
 
 
 @pytest.fixture
@@ -45,7 +45,7 @@ class TestAgentTimelineHidden:
     Validation Test Suite (Phase 4.1.4): Agent Timeline مرئي ومتاح للمستخدمين
     
     هذه الاختبارات تتأكد من أن agent execution traces متاحة للمستخدمين:
-    1. API endpoint موجود ويعمل (200 OK)
+    1. API endpoint يرفض العملية المفقودة (404)
     2. Dashboard UI يحتوي على Agent Timeline section
     3. Events منظمة ومسجلة بشكل صحيح
     4. Real-time polling mechanism موجود
@@ -53,15 +53,11 @@ class TestAgentTimelineHidden:
 
     def test_agent_traces_endpoint_returns_404(self, client, mock_operation_id):
         """
-        Validation 1: API endpoint `/api/agent-traces/{operation_id}` موجود ويُرجع 200 OK
+        Validation 1: API endpoint `/api/agent-traces/{operation_id}` يرفض معرّفًا بلا سجل ملكية
         """
         response = client.get(f"/api/agent-traces/{mock_operation_id}")
-        assert response.status_code == 200, f"Expected 200, got {response.status_code}"
-        data = response.json()
-        assert "operation_id" in data
-        assert "events" in data
-        assert isinstance(data["events"], list)
-        print(f"✓ Verified: /api/agent-traces/{mock_operation_id} returns 200 with events list")
+        assert response.status_code == 404
+        assert "events" not in response.json()
 
     def test_dashboard_lacks_agent_timeline_section(self, client):
         """
@@ -168,8 +164,8 @@ class TestAgentTimelineBugSummary:
         
         # 1. Check API endpoint
         response = client.get(f"/api/agent-traces/{mock_operation_id}")
-        assert response.status_code == 200
-        indicators.append("✓ API endpoint /api/agent-traces/{operation_id} returns 200")
+        assert response.status_code == 404
+        indicators.append("✓ API rejects access to traces of a missing operation")
         
         # 2. Check Dashboard UI
         response = client.get("/")

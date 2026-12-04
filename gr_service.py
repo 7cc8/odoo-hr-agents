@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from execution_control import ExecutionStopped, execution_scope
+
 import os
 import json
 import uuid
@@ -20,7 +22,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_gr_write_gateway import OdooGRWriteGateway
 from eos_service import detect_employee_nationality
 
@@ -192,6 +196,7 @@ class GRService:
         transaction_date: Optional[str] = None,
         description: Optional[str] = None,
         explicit_is_saudi: Optional[bool] = None,
+        state: str = "confirmed",
     ) -> GRDryRunResult:
         """
         الفحص التجريبي الاستباقي للمعاملة الحكومية وتدقيق الضوابط النظامية للمادة 40.
@@ -291,6 +296,8 @@ class GRService:
         if is_valid:
             token = f"GR-{uuid.uuid4().hex[:8].upper()}"
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
+                "_state": state,
                 "name": ref_name,
                 "employee_id": employee_id,
                 "employee_name": emp_name,
@@ -330,6 +337,7 @@ class GRService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def apply_gr_transaction(
         self,
         approval_token: str,
@@ -354,7 +362,7 @@ class GRService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token, None)
+        payload = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo, expected_state=state)
         if not payload:
             return GRExecutionResult(
                 success=False,
@@ -366,7 +374,7 @@ class GRService:
                 amount_sar=0.0,
                 state="",
                 readback_verified=False,
-                message_ar=f"رمز الموافقة '{approval_token}' غير صالح أو منتهي الصلاحية.",
+                message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية.",
                 audit_logged=False
             )
 
@@ -424,7 +432,8 @@ class GRService:
             }
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(audit_entry), ensure_ascii=False) + "\n")
 
             msg = (
                 f"تم اعتماد وتسجيل المعاملة الحكومية بنجاح في Odoo برقم #{created_id} "
@@ -444,6 +453,8 @@ class GRService:
                 message_ar=msg,
                 audit_logged=True
             )
+        except ExecutionStopped:
+            raise
         except Exception as e:
             return GRExecutionResult(
                 success=False,

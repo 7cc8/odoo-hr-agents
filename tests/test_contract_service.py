@@ -271,7 +271,13 @@ class TestContractService(unittest.TestCase):
             "identification_id": "1987654321",
         }
         self.mock_gw.update_or_create_contract.return_value = 88
-        self.mock_gw.read_contract.return_value = {"id": 88, "wage": 9000.0}
+        self.mock_gw.read_contract.side_effect = lambda record_id, fields: {
+            "id": record_id, "employee_id": [501, "Fixture"], "wage": 9000.0,
+            "is_saudi": True, "gosi_deduction": True,
+            "date_start": self.mock_gw.update_or_create_contract.call_args.kwargs["date_start"],
+            "l10n_sa_housing_allowance": 2250.0, "l10n_sa_transportation_allowance": 900.0,
+            "l10n_sa_other_allowances": 0.0,
+        }
 
         dry_res = self.service.dry_run_contract(
             employee_id=501,

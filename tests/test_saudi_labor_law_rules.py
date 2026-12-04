@@ -446,3 +446,12 @@ def test_article_80_termination_grounds():
     assert res_valid_absence.is_valid is True
     assert res_valid_absence.code == "ARTICLE_80_TERMINATION_VALID"
 
+
+
+def test_mudaqqiq_disciplinary_adapter_includes_prior_deductions():
+    from agents.mudaqqiq_agent import MudaqqiqAgent
+
+    agent = MudaqqiqAgent()
+    result = agent.validate_disciplinary(2.0, 100.0, prior_deductions_this_month_days=4.0)
+    assert not result.is_valid
+    assert result.code == "DISCIPLINARY_MONTHLY_TOTAL_EXCEEDS_5_DAYS"

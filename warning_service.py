@@ -18,15 +18,24 @@
 
 from __future__ import annotations
 
-import os
+from copy import deepcopy
+from threading import Lock
+from execution_control import ExecutionStopped, check_execution, execution_scope
+from odoo_readonly_repository import approval_binding, take_connection_approval
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+
+import html as html_lib
 import json
+import math
+import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from odoo_readonly_repository import OdooReadonlyRepository
-from odoo_warning_write_gateway import OdooWarningWriteGateway
+from odoo_warning_write_gateway import WARNING_LETTER_MODEL, OdooWarningWriteGateway
 from eos_service import detect_employee_nationality
 
 WARNING_AUDIT_LOG_FILE = os.path.join(os.path.dirname(__file__), "logs", "warning_audit_log.jsonl")
@@ -69,6 +78,53 @@ WARNING_LEVELS = {
 }
 
 STATUTORY_MAX_SINGLE_DEDUCTION_DAYS = 5.0  # المادة 71: سقف 5 أيام للمخالفة الواحدة
+
+
+def _active_company_id(repo: Any) -> Optional[int]:
+    from odoo_config_manager import current_odoo_scope
+
+    scope = current_odoo_scope()
+    if scope is not None and type(scope.company_id) is int:
+        return scope.company_id
+    cid = getattr(repo, "company_id", None)
+    return cid if type(cid) is int else None
+
+
+def _extract_m2o_id(value: Any) -> Optional[int]:
+    if type(value) is int:
+        return value
+    if isinstance(value, (list, tuple)) and value and type(value[0]) is int:
+        return value[0]
+    return None
+
+
+def _parse_contract_date(value: Any) -> Tuple[Optional[date], bool]:
+    """Parse Odoo contract date strings safely; unset values stay valid None."""
+    if value is None or value is False:
+        return None, True
+    if isinstance(value, datetime):
+        return value.date(), True
+    if isinstance(value, date):
+        return value, True
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None, True
+        if len(text) < 10:
+            return None, False
+        try:
+            return datetime.strptime(text[:10], "%Y-%m-%d").date(), True
+        except ValueError:
+            return None, False
+    return None, False
+
+
+def _normalize_html_text(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", " ", value)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return " ".join(html_lib.unescape(text).split())
 
 
 @dataclass
@@ -114,6 +170,9 @@ class WarningApplyResult:
     html_path: Optional[str]
     message_ar: str
     errors: List[str] = field(default_factory=list)
+    readback_verified: Optional[bool] = None
+    execution_status: str = "failed"
+    audit_logged: bool = False
 
 
 class WarningService:
@@ -128,48 +187,129 @@ class WarningService:
     ):
         self.repo = repo or OdooReadonlyRepository()
         self.gateway = gateway or OdooWarningWriteGateway()
-        self._pending_tokens: Dict[str, WarningDryRunResult] = {}
+        self._pending_tokens: Dict[str, dict] = {}
+        self._pending_lock = Lock()
         os.makedirs(os.path.dirname(WARNING_AUDIT_LOG_FILE), exist_ok=True)
         os.makedirs(WARNINGS_OUTPUT_DIR, exist_ok=True)
+
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
+        try:
+            audit_dir = os.path.dirname(WARNING_AUDIT_LOG_FILE)
+            if audit_dir:
+                os.makedirs(audit_dir, exist_ok=True)
+            from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+            enriched = {**entry, **scoped_specialist_audit_metadata(self.repo)}
+            with open(WARNING_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
+                af.write(json.dumps(mask_audit_secrets(enriched), ensure_ascii=False) + "\n")
+            return True
+        except Exception:
+            return False
 
     def get_supported_warning_levels(self) -> List[Dict[str, Any]]:
         """قائمة مستويات الإنذارات المدعومة نظامياً."""
         return list(WARNING_LEVELS.values())
 
+    def _resolve_employee_daily_wage(
+        self, employee_id: int, reference_date: Optional[date] = None
+    ) -> Tuple[Optional[float], Optional[str]]:
+        """استرجاع الأجر اليومي من العقد الساري فعلياً وفق التاريخ المرجعي، مع منع الخصم عند الغموض أو تعذر الإثبات."""
+        check_execution()
+        ref_date = reference_date or date.today()
+        contracts: Optional[Any] = None
+        used_employee_lookup = False
+        try:
+            if hasattr(self.repo, "get_employee_contracts"):
+                candidate = self.repo.get_employee_contracts(employee_id)
+                if isinstance(candidate, (list, tuple)):
+                    contracts = candidate
+                    used_employee_lookup = True
+            if contracts is None and hasattr(self.repo, "get_all_contracts"):
+                candidate = self.repo.get_all_contracts(limit=200)
+                if isinstance(candidate, (list, tuple)):
+                    contracts = candidate
+            if contracts is None and hasattr(self.repo, "get_contracts"):
+                candidate = self.repo.get_contracts(limit=100)
+                if isinstance(candidate, (list, tuple)):
+                    contracts = candidate
+        except ExecutionStopped:
+            raise
+        except Exception as exc:
+            return None, f"تعذر قراءة عقد الموظف من Odoo للتحقق من حد الخصم النظامي: {exc}"
+
+        if contracts is None:
+            return None, "مستودع البيانات لا يوفّر قراءة عقود الموظف للتحقق من الأجر الأساسي."
+
+        eligible: List[Tuple[Tuple[date, int], float]] = []
+        invalid_date_seen = False
+
+        for c in contracts:
+            if not isinstance(c, dict):
+                continue
+            emp_ref = c.get("employee_id")
+            if emp_ref is not None:
+                if _extract_m2o_id(emp_ref) != employee_id:
+                    continue
+            elif not used_employee_lookup:
+                continue
+
+            # hr.version لا يتضمن حقل state دائماً؛ بينما hr.contract يتطلب أن يكون open فقط
+            raw_state = c.get("state")
+            if raw_state is not None and raw_state is not False and str(raw_state).strip() != "":
+                if str(raw_state).strip().lower() != "open":
+                    continue
+
+            start_d, start_ok = _parse_contract_date(c.get("date_start"))
+            end_d, end_ok = _parse_contract_date(c.get("date_end"))
+            if not start_ok or not end_ok:
+                invalid_date_seen = True
+                continue
+            if start_d is not None and end_d is not None and start_d > end_d:
+                invalid_date_seen = True
+                continue
+            if start_d is not None and start_d > ref_date:
+                continue
+            if end_d is not None and end_d < ref_date:
+                continue
+
+            raw_wage = c.get("wage")
+            if isinstance(raw_wage, bool) or raw_wage is None:
+                continue
+            try:
+                basic = float(raw_wage)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(basic) and basic > 0:
+                contract_id = c.get("id")
+                cid_rank = contract_id if type(contract_id) is int else 0
+                eligible.append(((start_d or date.min, cid_rank), round(basic / 30.0, 2)))
+
+        if invalid_date_seen:
+            return None, "تعذر التحقق من صلاحية تواريخ عقد الموظف؛ يُمنع اعتماد أي خصم مالي قبل تصحيح بيانات العقد."
+        if not eligible:
+            return None, "لم يُعثر على عقد عمل ساري المفعول بأجر أساسي صالح (> 0) للموظف للتحقق من سقف الخصم النظامي (المادة 71)."
+
+        eligible.sort(key=lambda item: item[0], reverse=True)
+        if (
+            len(eligible) > 1
+            and eligible[0][0] == eligible[1][0]
+            and not math.isclose(eligible[0][1], eligible[1][1], rel_tol=0.0, abs_tol=0.01)
+        ):
+            return None, "يوجد تعارض بين أكثر من عقد سارٍ للموظف بأجور مختلفة؛ يتعذر إثبات الأجر المعتمد للخصم."
+
+        return eligible[0][1], None
+
     def get_employee_daily_wage(self, employee_id: int) -> float:
         """احتساب الأجر اليومي للموظف (الأجر الأساسي / 30 يوماً)."""
-        try:
-            contracts = self.repo.get_contracts(limit=100)
-            emp_contracts = [
-                c for c in contracts
-                if (c.get("employee_id") and (
-                    c["employee_id"] == employee_id or
-                    (isinstance(c["employee_id"], (list, tuple)) and c["employee_id"][0] == employee_id)
-                ))
-            ]
-            for c in emp_contracts:
-                if c.get("state") in ("open", "draft", "close"):
-                    basic = float(c.get("wage") or 0.0)
-                    if basic > 0:
-                        return round(basic / 30.0, 2)
-        except Exception:
-            pass
-        return 0.0
+        daily_wage, _ = self._resolve_employee_daily_wage(employee_id, reference_date=date.today())
+        return daily_wage if daily_wage is not None else 0.0
 
     def _resolve_warning_type_id(self, type_name: str) -> int:
-        """جلب أو إنشاء معرف نوع الإنذار في Odoo (warning.type)."""
-        try:
-            types = self.repo.get_warning_types()
-            for t in types:
-                if type_name.lower() in str(t.get("name", "")).lower():
-                    return t["id"]
-            if types:
-                return types[0]["id"]
-            # إنشاء نوع جديد إذا كان الجدول فارغاً
-            return self.gateway.create_warning_type(type_name)
-        except Exception:
-            pass
-        return 1
+        """Resolve the configured warning type without creating records in preview."""
+        target = type_name.strip().casefold()
+        return next((
+            item["id"] for item in self.repo.get_warning_types()
+            if str(item.get("name", "")).strip().casefold() == target and item.get("id")
+        ), 0)
 
     def dry_run_warning(
         self,
@@ -259,38 +399,68 @@ class WarningService:
         except Exception:
             pass
 
+        # التحقق من نطاق المنشأة إن كان محدداً
+        active_company = _active_company_id(self.repo)
+        emp_company = _extract_m2o_id(employee.get("company_id"))
+        if active_company is not None and emp_company is not None and emp_company != active_company:
+            errors.append("الموظف المحدد خارج نطاق المنشأة النشطة.")
+
         # حساب الأجر اليومي والخصومات (المادة 71)
-        daily_wage = self.get_employee_daily_wage(employee_id)
+        valid_days = 0.0
+        if isinstance(deduction_days, bool) or not isinstance(deduction_days, (int, float)) or not math.isfinite(float(deduction_days)) or float(deduction_days) < 0:
+            errors.append("عدد أيام الخصم غير صالح؛ يجب أن يكون رقماً حقيقياً غير سالب.")
+        else:
+            valid_days = float(deduction_days)
+
+        valid_amount: Optional[float] = None
+        if deduction_amount is not None:
+            if isinstance(deduction_amount, bool) or not isinstance(deduction_amount, (int, float)) or not math.isfinite(float(deduction_amount)) or float(deduction_amount) < 0:
+                errors.append("مبلغ الخصم غير صالح؛ يجب أن يكون رقماً حقيقياً غير سالب.")
+            else:
+                valid_amount = float(deduction_amount)
+
+        resolved_daily_wage, wage_error = self._resolve_employee_daily_wage(employee_id, reference_date=date.today())
+        daily_wage = resolved_daily_wage if resolved_daily_wage is not None else 0.0
+
+        requested_monetary = (valid_days > 0) or (valid_amount is not None and valid_amount > 0)
+        if has_deduction is False and requested_monetary:
+            errors.append("تعارض في بيانات الخصم: تم تحديد قيمة خصم مع تعطيل خيار الخصم.")
         if has_deduction is None:
-            has_deduction = level_meta["has_deduction_default"] or (deduction_days > 0) or (deduction_amount is not None and deduction_amount > 0)
+            has_deduction = level_meta["has_deduction_default"] or requested_monetary
 
         calc_deduction_amount = 0.0
+        norm_deduction_days = valid_days
         if has_deduction:
-            if deduction_amount is not None and deduction_amount > 0:
-                calc_deduction_amount = round(deduction_amount, 2)
-                if daily_wage > 0:
-                    deduction_days = round(calc_deduction_amount / daily_wage, 1)
-            elif deduction_days > 0 and daily_wage > 0:
-                calc_deduction_amount = round(deduction_days * daily_wage, 2)
+            if valid_amount is not None and valid_amount > 0:
+                calc_deduction_amount = round(valid_amount, 2)
+            elif valid_days > 0 and daily_wage > 0:
+                calc_deduction_amount = round(valid_days * daily_wage, 2)
 
-            # التحقق الصارم من سقف المادة 71 (5 أيام كحد أقصى للمخالفة الواحدة)
-            if deduction_days > STATUTORY_MAX_SINGLE_DEDUCTION_DAYS:
+            if calc_deduction_amount <= 0 and valid_days <= 0:
+                errors.append("يلزم تحديد عدد أيام أو مبلغ خصم موجب أكبر من الصفر عند تفعيل الخصم.")
+            elif resolved_daily_wage is None or daily_wage <= 0:
                 errors.append(
-                    f"مخالفة نظامية صريحة (المادة 71 من نظام العمل): لا يجوز أن يزيد الحسم عن أجر 5 أيام "
-                    f"عن المخالفة الواحدة (المطلوب: {deduction_days} أيام)."
+                    wage_error
+                    or "تعذر إثبات الأجر اليومي للموظف؛ يُمنع اعتماد أي إنذار بخصم مالي دون التحقق من سقف المادة 71."
                 )
+            else:
+                effective_days = (calc_deduction_amount / daily_wage) if valid_amount is not None and valid_amount > 0 else valid_days
+                if valid_amount is not None and valid_amount > 0:
+                    norm_deduction_days = round(effective_days, 1)
 
-            if daily_wage > 0 and calc_deduction_amount > (daily_wage * STATUTORY_MAX_SINGLE_DEDUCTION_DAYS):
-                errors.append(
-                    f"مخالفة نظامية (المادة 71): مبلغ الخصم ({calc_deduction_amount:,.2f} ر.س) يتجاوز "
-                    f"أجر خمسة أيام ({daily_wage * 5:,.2f} ر.س)."
+                # التحقق الصارم من سقف المادة 71 (5 أيام كحد أقصى للمخالفة الواحدة)
+                if effective_days > STATUTORY_MAX_SINGLE_DEDUCTION_DAYS or calc_deduction_amount > (daily_wage * STATUTORY_MAX_SINGLE_DEDUCTION_DAYS):
+                    errors.append(
+                        f"مخالفة نظامية صريحة (المادة 71 من نظام العمل): لا يجوز أن يزيد الحسم عن أجر 5 أيام "
+                        f"عن المخالفة الواحدة (المطلوب: {round(effective_days, 2)} أيام / {calc_deduction_amount:,.2f} ر.س، "
+                        f"الحد الأقصى: {daily_wage * STATUTORY_MAX_SINGLE_DEDUCTION_DAYS:,.2f} ر.س)."
+                    )
+
+                legal_notes.append(
+                    f"⚖️ مطابقة المادة 71: تم توقيع خصم أجر {norm_deduction_days} يوم بمبلغ {calc_deduction_amount:,.2f} ر.س "
+                    f"(الأجر اليومي المعتمد: {daily_wage:,.2f} ر.س)."
                 )
-
-
-            legal_notes.append(
-                f"⚖️ مطابقة المادة 71: تم توقيع خصم أجر {deduction_days} يوم بمبلغ {calc_deduction_amount:,.2f} ر.س "
-                f"(الأجر اليومي المعتمد: {daily_wage:,.2f} ر.س)."
-            )
+        deduction_days = norm_deduction_days
 
         # التذكير بإلزامية التحقيق (المادة 72)
         legal_notes.append(
@@ -302,6 +472,8 @@ class WarningService:
         reference_code = f"WARN-{year}-{employee_id}-{rand_part}"
 
         type_id = self._resolve_warning_type_id(level_meta["title_ar"])
+        if not type_id:
+            errors.append("نوع خطاب الإنذار المطابق غير متاح في Odoo. لا تنشئ المعاينة أنواعًا جديدة.")
 
         # صياغة نص الإنذار
         id_title_ar = "الهوية الوطنية" if is_saudi else "الإقامة النظامية"
@@ -359,9 +531,15 @@ class WarningService:
             errors=errors,
         )
 
-        self._pending_tokens[approval_token] = result
+        if result.is_valid:
+            self._pending_tokens[approval_token] = {
+                **approval_binding(self.repo),
+                "draft": deepcopy(result),
+                "employee_company_id": emp_company,
+            }
         return result
 
+    @execution_scope()
     def apply_warning(
         self,
         approval_token: str,
@@ -372,7 +550,31 @@ class WarningService:
         المرحلة الثانية من التحقق المزدوج: التأكد من رمز الموافقة والكلمة الإلزامية "تأكيد"،
         ثم الحفظ في Odoo (warning.letter) وإجراء فحص القراءة المستقل (Readback Verification).
         """
-        if not approval_token or approval_token not in self._pending_tokens:
+        check_execution()
+        if not user_confirmation_text or user_confirmation_text.strip() != "تأكيد":
+            message = "يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد خطاب الإنذار."
+            return WarningApplyResult(
+                is_success=False,
+                warning_letter_id=None,
+                employee_id=0,
+                employee_name="",
+                warning_level="",
+                reference_code="",
+                state="rejected",
+                readback_data=None,
+                pdf_path=None,
+                html_path=None,
+                message_ar=message,
+                errors=[message],
+                readback_verified=None,
+                execution_status="rejected",
+                audit_logged=False,
+            )
+
+        with self._pending_lock:
+            bound = take_connection_approval(self._pending_tokens, approval_token, self.repo) if approval_token else None
+        if bound is None:
+            message = "رمز الموافقة غير صالح أو منتهي الصلاحية. يجب إجراء المعاينة أولاً."
             return WarningApplyResult(
                 is_success=False,
                 warning_letter_id=None,
@@ -384,90 +586,164 @@ class WarningService:
                 readback_data=None,
                 pdf_path=None,
                 html_path=None,
-                message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية. يجب إجراء المعاينة (Dry-Run) أولاً.",
-                errors=["رمز الموافقة approval_token غير موجود أو منتهي الصلاحية."],
+                message_ar=message,
+                errors=[message],
+                readback_verified=None,
+                execution_status="failed",
+                audit_logged=False,
             )
 
-        draft = self._pending_tokens[approval_token]
+        draft = bound["draft"]
+        emp_company_id = bound.get("employee_company_id")
+        active_company = _active_company_id(self.repo)
+        today_date = date.today()
+        today_iso = today_date.isoformat()
 
-        if user_confirmation_text.strip() != "تأكيد":
-            return WarningApplyResult(
-                is_success=False,
-                warning_letter_id=None,
-                employee_id=draft.employee_id,
-                employee_name=draft.employee_name,
-                warning_level=draft.warning_level,
-                reference_code=draft.reference_code,
-                state="rejected",
-                readback_data=None,
-                pdf_path=None,
-                html_path=None,
-                message_ar="مبدأ التحقق المزدوج: يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد وإصدار خطاب الإنذار.",
-                errors=["نص التأكيد غير مطابق للكلمة الإلزامية 'تأكيد'."],
+        # إعادة التحقق المالي من العقد الساري والأجر قبل إرسال الكتابة (فحص سابق للإرسال وليس معاملة ذرية مع Odoo)
+        if draft.has_deduction or draft.deduction_amount > 0 or draft.deduction_days > 0:
+            check_execution()
+            current_daily_wage, wage_error = self._resolve_employee_daily_wage(
+                draft.employee_id, reference_date=today_date
             )
+            failure_msg: Optional[str] = None
+            if current_daily_wage is None or current_daily_wage <= 0:
+                failure_msg = (
+                    f"{wage_error or 'تعذر إثبات العقد الساري والأجر الحالي للموظف.'} "
+                    "تم إيقاف التنفيذ ويلزم إجراء معاينة جديدة."
+                )
+            else:
+                ceiling_exceeded = (
+                    draft.deduction_amount > (current_daily_wage * STATUTORY_MAX_SINGLE_DEDUCTION_DAYS)
+                    or (draft.deduction_amount / current_daily_wage) > STATUTORY_MAX_SINGLE_DEDUCTION_DAYS
+                )
+                wage_changed = not math.isclose(
+                    current_daily_wage, float(draft.daily_wage or 0.0), rel_tol=0.0, abs_tol=0.01
+                )
+                if ceiling_exceeded or wage_changed:
+                    failure_msg = (
+                        "تغيّرت بيانات العقد الساري أو الأجر اليومي بعد المعاينة ولم يعد الخصم المعتمد مطابقاً؛ "
+                        "تم رفض التنفيذ دون إرسال أي كتابة ويلزم إجراء معاينة جديدة."
+                    )
+            if failure_msg is not None:
+                return WarningApplyResult(
+                    is_success=False,
+                    warning_letter_id=None,
+                    employee_id=draft.employee_id,
+                    employee_name=draft.employee_name,
+                    warning_level=draft.warning_level,
+                    reference_code=draft.reference_code,
+                    state="failed",
+                    readback_data=None,
+                    pdf_path=None,
+                    html_path=None,
+                    message_ar=failure_msg,
+                    errors=[failure_msg],
+                    readback_verified=None,
+                    execution_status="failed",
+                    audit_logged=False,
+                )
+
+        email_subject = f"{draft.warning_title_ar} - {draft.employee_name} ({draft.reference_code})"
+        email_body = f"<p>{draft.preview_body_ar.replace(chr(10), '<br/>')}</p>"
+        notes = f"المخالفة: {draft.violation_description} | السند النظامي: {draft.labor_law_article}"
 
         values: Dict[str, Any] = {
             "name": draft.reference_code,
             "employee_id": draft.employee_id,
             "warning_type_id": draft.warning_type_id,
-            "date_sent": date.today().isoformat(),
-            "email_subject": f"{draft.warning_title_ar} - {draft.employee_name} ({draft.reference_code})",
-            "email_body": f"<p>{draft.preview_body_ar.replace(chr(10), '<br/>')}</p>",
-            "notes": f"المخالفة: {draft.violation_description} | السند النظامي: {draft.labor_law_article}",
+            "date_sent": today_iso,
+            "email_subject": email_subject,
+            "email_body": email_body,
+            "notes": notes,
             "state": "draft",
             "has_deduction": draft.has_deduction,
         }
+        if active_company is not None:
+            values["company_id"] = active_company
 
         if draft.has_deduction and draft.deduction_amount > 0:
             values["deduction_amount"] = draft.deduction_amount
-            values["deduction_date"] = date.today().isoformat()
+            values["deduction_date"] = today_iso
 
-        try:
-            letter_id = self.gateway.create_warning_letter(values)
-        except Exception as exc:
-            return WarningApplyResult(
-                is_success=False,
-                warning_letter_id=None,
-                employee_id=draft.employee_id,
-                employee_name=draft.employee_name,
-                warning_level=draft.warning_level,
-                reference_code=draft.reference_code,
-                state="failed",
-                readback_data=None,
-                pdf_path=None,
-                html_path=None,
-                message_ar=f"فشل إنشاء خطاب الإنذار في Odoo: {exc}",
-                errors=[str(exc)],
-            )
+        expected: Dict[str, Any] = {
+            "name": draft.reference_code,
+            "employee_id": draft.employee_id,
+            "warning_type_id": draft.warning_type_id,
+            "date_sent": today_iso,
+            "email_subject": email_subject,
+            "notes": notes,
+            "has_deduction": draft.has_deduction,
+            "state": "draft",
+        }
+        if draft.has_deduction and draft.deduction_amount > 0:
+            expected["deduction_amount"] = draft.deduction_amount
+            expected["deduction_date"] = today_iso
+        if active_company is not None:
+            expected["company_id"] = active_company
 
-        # التحقق المستقل بعد الكتابة (Readback Verification)
-        readback = None
-        try:
-            readback = self.gateway.read_warning_letter(letter_id)
-        except Exception:
-            readback = {"id": letter_id, "state": "draft"}
+        created_id, evidence, readback = write_and_verify_odoo_effect(
+            lambda: self.gateway.create_warning_letter(values),
+            self.gateway.read_warning_letter,
+            expected,
+            extra_fields=("email_body", "company_id"),
+        )
 
-        # توليد المستندات HTML و PDF
+        if evidence.get("readback_verified") is True and isinstance(readback, dict):
+            mismatches = list(evidence.get("verification_fields") or [])
+            missing_fields: List[str] = []
+
+            if "email_body" not in readback or readback.get("email_body") is None:
+                missing_fields.append("email_body")
+            elif readback.get("email_body") is False or _normalize_html_text(readback.get("email_body")) != _normalize_html_text(email_body):
+                mismatches.append("email_body")
+
+            if active_company is None and emp_company_id is not None:
+                if "company_id" not in readback or readback.get("company_id") in (None, False):
+                    missing_fields.append("company_id")
+                elif _extract_m2o_id(readback.get("company_id")) != emp_company_id:
+                    mismatches.append("company_id")
+
+            if mismatches:
+                evidence["readback_verified"] = False
+                evidence["verification_status"] = "mismatch"
+                evidence["execution_status"] = "failed"
+                evidence["verification_fields"] = mismatches
+            elif missing_fields:
+                evidence["readback_verified"] = None
+                evidence["verification_status"] = "unavailable"
+                evidence["execution_status"] = "inconclusive"
+                evidence["missing_fields"] = missing_fields
+
+        verified = evidence["readback_verified"] is True
+        execution_status = evidence["execution_status"]
+        readback_data = readback if readback else None
+
+        # توليد المستندات HTML و PDF فقط عند ثبوت نجاح التنفيذ عبر Readback
         html_path = None
         pdf_path = None
-        try:
-            html_content = self.render_warning_html(draft, letter_id)
-            html_filename = f"warning_{letter_id}_{draft.reference_code}.html"
-            html_path = os.path.join(WARNINGS_OUTPUT_DIR, html_filename)
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
+        if verified and created_id is not None:
+            try:
+                os.makedirs(WARNINGS_OUTPUT_DIR, exist_ok=True)
+                html_content = self.render_warning_html(draft, created_id)
+                html_filename = f"warning_{created_id}_{draft.reference_code}.html"
+                html_path = os.path.join(WARNINGS_OUTPUT_DIR, html_filename)
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html_content)
 
-            pdf_filename = f"warning_{letter_id}_{draft.reference_code}.pdf"
-            pdf_path = os.path.join(WARNINGS_OUTPUT_DIR, pdf_filename)
-            self._render_html_to_pdf(html_path, pdf_path)
-        except Exception as doc_err:
-            draft.legal_notes.append(f"تنبيه توليد الوثيقة: {doc_err}")
+                pdf_filename = f"warning_{created_id}_{draft.reference_code}.pdf"
+                candidate_pdf = os.path.join(WARNINGS_OUTPUT_DIR, pdf_filename)
+                if self._render_html_to_pdf(html_path, candidate_pdf) and os.path.exists(candidate_pdf):
+                    pdf_path = candidate_pdf
+            except Exception as doc_err:
+                draft.legal_notes.append(f"تنبيه توليد الوثيقة: {doc_err}")
 
         # تسجيل وتدقيق العملية في سجل التدقيق
         audit_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "action": "create_warning_letter",
-            "warning_letter_id": letter_id,
+            "model": WARNING_LETTER_MODEL,
+            "database": getattr(self.repo, "db", None),
+            "warning_letter_id": created_id,
             "reference_code": draft.reference_code,
             "employee_id": draft.employee_id,
             "employee_name": draft.employee_name,
@@ -479,27 +755,32 @@ class WarningService:
             "executor": executor,
             "html_path": html_path,
             "pdf_path": pdf_path,
+            **evidence,
         }
-        try:
-            with open(WARNING_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
-                af.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        audit_logged = self._write_audit_log(audit_entry)
 
-        self._pending_tokens.pop(approval_token, None)
+        message_ar = odoo_effect_message(
+            evidence,
+            f"تم إصدار وتوثيق خطاب الإنذار بنجاح في Odoo (سجل رقم #{created_id}) بالرقم المرجعي {draft.reference_code}.",
+        )
+        state = (readback_data.get("state") if readback_data else None) or execution_status
 
         return WarningApplyResult(
-            is_success=True,
-            warning_letter_id=letter_id,
+            is_success=verified,
+            warning_letter_id=created_id,
             employee_id=draft.employee_id,
             employee_name=draft.employee_name,
             warning_level=draft.warning_level,
             reference_code=draft.reference_code,
-            state=readback.get("state") if readback else "draft",
-            readback_data=readback,
+            state=state,
+            readback_data=readback_data,
             pdf_path=pdf_path if (pdf_path and os.path.exists(pdf_path)) else None,
             html_path=html_path,
-            message_ar=f"تم إصدار وتوثيق خطاب الإنذار بنجاح في Odoo (سجل رقم #{letter_id}) بالرقم المرجعي {draft.reference_code}.",
+            message_ar=message_ar,
+            errors=[] if verified else [message_ar],
+            readback_verified=evidence["readback_verified"],
+            execution_status=execution_status,
+            audit_logged=audit_logged,
         )
 
     def _render_html_to_pdf(self, html_path: str, pdf_path: str) -> bool:

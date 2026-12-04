@@ -15,10 +15,11 @@
 from __future__ import annotations
 
 import os
-import xmlrpc.client
+from execution_control import ExecutionStopped, check_execution, controlled_rpc_proxy, external_call
 from typing import Any, Dict, List, Optional
 
-from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
+from environment_policy import ALLOWED_DEV_DBS, ALLOWED_TEST_DBS, require_allowed_write_db
+from odoo_write_gateway import require_created_record_id
 
 WARNING_LETTER_MODEL = "warning.letter"
 WARNING_TYPE_MODEL = "warning.type"
@@ -59,7 +60,8 @@ class OdooWarningWriteGateway:
         models: Optional[Any] = None,
     ):
         self.url = (url or os.environ.get("ODOO_URL", "")).rstrip("/")
-        self.db = db or os.environ.get("ODOO_DB", "")
+        raw_db = os.environ.get("ODOO_DB", "") if db is None else db
+        self.db = raw_db.strip() if isinstance(raw_db, str) else ""
         self.username = username or os.environ.get("ODOO_USERNAME", "")
         self.password = password or os.environ.get("ODOO_PASSWORD", "") or os.environ.get("ODOO_API_KEY", "")
 
@@ -70,37 +72,45 @@ class OdooWarningWriteGateway:
         self._models = models
 
     def _check_environment_guard(self) -> None:
-        allowed = ALLOWED_TEST_DBS | ALLOWED_DEV_DBS
-        if self.db and self.db not in allowed:
-            raise WarningEnvironmentGuardError(
-                f"حارس البيئة: قاعدة البيانات '{self.db}' غير مصرح بها للكتابة."
-            )
+        require_allowed_write_db(
+            self.db,
+            WarningEnvironmentGuardError,
+            allowed_dbs=ALLOWED_TEST_DBS | ALLOWED_DEV_DBS,
+        )
 
     def _get_connection(self) -> tuple[int, Any]:
         self._check_environment_guard()
+        check_execution()
         if self._uid is not None and self._models is not None:
             return self._uid, self._models
 
         try:
             if self._common is None:
-                self._common = xmlrpc.client.ServerProxy(
+                self._common = controlled_rpc_proxy(
                     f"{self.url}/xmlrpc/2/common",
                     allow_none=True
                 )
-            uid = self._common.authenticate(self.db, self.username, self.password, {})
+            uid = external_call(
+                self._common.authenticate,
+                self.db,
+                self.username,
+                self.password,
+                {},
+                write=False,
+            )
             if not uid:
                 raise WarningWriteGatewayError("فشل تسجيل الدخول والتوثيق مع Odoo لبوابة الإنذارات.")
             self._uid = uid
 
             if self._models is None:
-                self._models = xmlrpc.client.ServerProxy(
+                self._models = controlled_rpc_proxy(
                     f"{self.url}/xmlrpc/2/object",
                     allow_none=True
                 )
 
             return self._uid, self._models
         except Exception as exc:
-            if isinstance(exc, (WarningEnvironmentGuardError, WarningWriteGatewayError)):
+            if isinstance(exc, (ExecutionStopped, WarningEnvironmentGuardError, WarningWriteGatewayError)):
                 raise
             raise WarningWriteGatewayError(f"خطأ في الاتصال مع Odoo: {exc}") from exc
 
@@ -121,11 +131,22 @@ class OdooWarningWriteGateway:
                 f"الإجراء '{method}' غير مصرح به في بوابة الإنذارات التأديبية."
             )
 
+        check_execution()
         uid, models = self._get_connection()
-        kwargs = kwargs or {}
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        kwargs = dict(kwargs or {})
+        if scope is not None and scope.company_id is not None:
+            kwargs["context"] = {**kwargs.get("context", {}), "allowed_company_ids": [scope.company_id]}
 
         try:
-            return models.execute_kw(self.db, uid, self.password, model, method, args, kwargs)
+            return external_call(
+                models.execute_kw, self.db, uid, self.password, model, method, args, kwargs,
+                write=method not in {"read", "search_read", "fields_get"},
+            )
+        except ExecutionStopped:
+            raise
         except Exception as exc:
             raise WarningWriteGatewayError(f"فشل تنفيذ العملية {method} على {model}: {exc}") from exc
 
@@ -133,28 +154,33 @@ class OdooWarningWriteGateway:
         """إنشاء خطاب إنذار في Odoo (warning.letter)."""
         if not isinstance(values, dict) or not values:
             raise WarningWriteGatewayError("create_warning_letter يتطلب قاموس بيانات غير فارغ.")
+        for id_key, label in (
+            ("employee_id", "الموظف"),
+            ("warning_type_id", "نوع الإنذار"),
+            ("company_id", "المنشأة"),
+        ):
+            if id_key in values and (id_key == "employee_id" or values[id_key] is not None):
+                val = values[id_key]
+                if type(val) is not int or val <= 0:
+                    raise WarningWriteGatewayError(f"معرّف {label} ({id_key}) يجب أن يكون رقماً صحيحاً موجباً.")
 
         kwargs: Dict[str, Any] = {}
         if context is not None:
             kwargs["context"] = context
 
         res_id = self._call(WARNING_LETTER_MODEL, "create", [values], kwargs)
-        if not res_id or not isinstance(res_id, int):
-            raise WarningWriteGatewayError(f"فشل إنشاء خطاب الإنذار، المعرف المسترجع غير صالح: {res_id}")
-        return res_id
+        return require_created_record_id(res_id)
 
     def create_warning_type(self, name: str) -> int:
         """إنشاء نوع إنذار جديد في Odoo (warning.type)."""
         if not name or not name.strip():
             raise WarningWriteGatewayError("اسم نوع الإنذار لا يمكن أن يكون فارغاً.")
         type_id = self._call(WARNING_TYPE_MODEL, "create", [{"name": name.strip()}])
-        if not type_id or not isinstance(type_id, int):
-            raise WarningWriteGatewayError(f"فشل إنشاء نوع الإنذار: {name}")
-        return type_id
+        return require_created_record_id(type_id)
 
     def read_warning_letter(self, letter_id: int, fields: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
         """قراءة خطاب إنذار محدد للتحقق بعد الكتابة (Readback Verification)."""
-        if not isinstance(letter_id, int) or letter_id <= 0:
+        if type(letter_id) is not int or letter_id <= 0:
             raise WarningWriteGatewayError("معرف خطاب الإنذار يجب أن يكون رقماً صحيحاً موجباً.")
 
         target_fields = fields or [
@@ -166,6 +192,7 @@ class OdooWarningWriteGateway:
             "warning_type_id",
             "date_sent",
             "email_subject",
+            "email_body",
             "notes",
             "state",
             "has_deduction",

@@ -401,7 +401,7 @@ else:
 def get_main_dashboard_html() -> str:
     """Returns the primary multi-agent operations cockpit (templates/dashboard.html)."""
     raw_content = DASHBOARD_FILE.read_text(encoding="utf-8") if DASHBOARD_FILE.exists() else DASHBOARD_HTML_PAGE
-    return raw_content
+    return raw_content.replace("__XLSX_MAX_FILE_BYTES__", str(parser.MAX_FILE_SIZE_BYTES))
 
 
 @app.get("/chat", response_class=HTMLResponse)
@@ -458,4 +458,4 @@ def get_odoo_hr_hq_html() -> str:
 if __name__ == "__main__":
     import uvicorn
     print("Starting Odoo HR Dashboard on http://localhost:8000 ...")
-    uvicorn.run("web_service:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run("web_service:app", host="127.0.0.1", port=8000, reload=False, workers=1)

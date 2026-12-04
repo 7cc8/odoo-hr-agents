@@ -202,6 +202,7 @@ class TestFahasServiceDeterministic:
     def setup_method(self):
         """إعداد mock للاختبارات"""
         self.mock_repo = Mock()
+        self.mock_repo.get_company_ids.return_value = [1, 15, 16, 17]
         self.fahas = FahasAgent(repository=self.mock_repo)
     
     def test_group_count_mock(self):
@@ -217,7 +218,7 @@ class TestFahasServiceDeterministic:
         self.mock_repo._models.execute_kw.return_value = mock_groups
         
         # محاكاة list_companies للشركات المفقودة
-        with patch.object(self.fahas, 'list_companies', return_value=[
+        with patch.object(self.mock_repo, 'get_accessible_companies', return_value=[
             {"id": 1, "name": "My Company"},
             {"id": 15, "name": "شركة النخبة الذكية للتقنية"},
             {"id": 16, "name": "شركة توركين للتجزئة"}, 
@@ -272,6 +273,7 @@ class TestSevenQuestionsFlow:
     
     def setup_method(self):
         self.mock_repo = Mock()
+        self.mock_repo.get_company_ids.return_value = [1, 15, 16, 17]
         self.fahas = FahasAgent(repository=self.mock_repo)
     
     def test_q1_list_companies(self):
@@ -328,7 +330,7 @@ class TestSevenQuestionsFlow:
         
         self.mock_repo._models.execute_kw.return_value = mock_groups
         
-        with patch.object(self.fahas, 'list_companies', return_value=[
+        with patch.object(self.mock_repo, 'get_accessible_companies', return_value=[
             {"id": 1, "name": "My Company"},
             {"id": 15, "name": "شركة النخبة الذكية للتقنية"},
             {"id": 16, "name": "شركة توركين للتجزئة"},

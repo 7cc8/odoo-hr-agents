@@ -40,6 +40,7 @@ class TestFahasServiceAndSeparation(unittest.TestCase):
     # 1. اختبار استعلام فاحص الفعلي للعدد count_records
     # -------------------------------------------------------------------------
     def test_fahas_executes_count_records_task(self):
+        self.mock_repo.get_company_ids.return_value = [10]
         self.mock_repo._models.execute_kw.return_value = 15
 
         res = self.fahas.execute_query_task(
@@ -54,6 +55,8 @@ class TestFahasServiceAndSeparation(unittest.TestCase):
         args = self.mock_repo._models.execute_kw.call_args[0]
         self.assertEqual(args[3], "hr.employee")
         self.assertEqual(args[4], "search_count")
+        self.assertIn(("company_id", "=", 10), args[5][0])
+        self.assertEqual(args[6]["context"]["allowed_company_ids"], [10])
 
     # -------------------------------------------------------------------------
     # 2. اختبار استعلام فاحص الفعلي للبحث search_records

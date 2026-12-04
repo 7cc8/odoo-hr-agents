@@ -114,6 +114,7 @@ class DeletionPlan:
     expires_at: float
     user_id: str
     consumed: bool = False
+    connection_identity: Optional[str] = None
 
     def is_valid(self, current_user_id: Optional[str] = None) -> Tuple[bool, str]:
         if self.consumed:
@@ -135,6 +136,7 @@ class DeletionPlan:
             "company_id": self.company_id,
             "company_name": self.company_name,
             "connection_id": self.connection_id,
+            "connection_identity": self.connection_identity,
             "count": self.count,
             "reason": self.reason,
             "known_impact": self.known_impact,
@@ -193,6 +195,15 @@ def create_deletion_plan(
 
     model_label = MODEL_LABELS.get(model, model)
 
+    from odoo_config_manager import OdooConnectionScopeError, resolve_odoo_connection
+
+    try:
+        scope = resolve_odoo_connection(connection_id)
+    except OdooConnectionScopeError as exc:
+        raise DeletionPolicyError(str(exc)) from exc
+    if scope.company_id is not None and company_id not in (None, scope.company_id):
+        raise DeletionPolicyError("منشأة السجل لا تطابق نطاق الاتصال.")
+
     return DeletionPlan(
         plan_id=plan_id,
         action_type=action_norm,
@@ -203,6 +214,7 @@ def create_deletion_plan(
         company_id=company_id,
         company_name=company_name,
         connection_id=connection_id,
+        connection_identity=scope.target_identity,
         count=1,
         reason=reason,
         known_impact=impact_text,

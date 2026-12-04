@@ -30,6 +30,8 @@ import subprocess
 import glob
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -39,13 +41,68 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 TEMPLATES_DIR = ROOT_DIR / "templates" / "sijil"
 
 
+_DOMAIN_OPERATION_LOGS = {
+    "leave": ("leave_audit_log.jsonl", "طلب إجازة", "leave_id", "hr.leave"),
+    "attendance": ("attendance_audit_log.jsonl", "حضور وانصراف", "attendance_id", "hr.attendance"),
+    "contract": ("contract_audit_log.jsonl", "عقد عمل", "contract_id", "hr.version"),
+    "payroll": ("payroll_audit_log.jsonl", "قسيمة راتب", "payslip_id", "hr.payslip"),
+    "recruitment": ("recruitment_audit_log.jsonl", "طلب توظيف", "applicant_id", "hr.applicant"),
+    "warning": ("warning_audit_log.jsonl", "خطاب إنذار تأديبي", "warning_letter_id", "warning.letter"),
+    "disciplinary": ("disciplinary_audit_log.jsonl", "جزاء تأديبي", "action_id", "hr.disciplinary"),
+    "letter": ("letter_audit_log.jsonl", "إصدار خطاب رسمي", "approval_request_id", "approval.request"),
+    "expense": ("expense_audit_log.jsonl", "طلب مصروفات وعهدة", "expense_id", "hr.expense"),
+}
+
+
+_MAX_RECENT_BATCH_ENTRIES = 4096
+
+
+class SijilPdfUnavailable(RuntimeError):
+    """All available PDF renderers failed."""
+
+
+class SijilBatchWindowUnavailable(RuntimeError):
+    """The recent-batch search exceeded its bounded scan."""
+
+
+def _rendered_pdf(data: bytes) -> bool:
+    trailer = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*\Z", data)
+    if not data.startswith(b"%PDF-") or trailer is None:
+        return False
+    xref = int(trailer[1])
+    return 0 < xref < trailer.start() and (
+        data.startswith(b"xref", xref) or bool(re.match(rb"\d+\s+\d+\s+obj", data[xref:xref + 64]))
+    )
+
+
 class SijilAuditService:
     """
     الخدمة المركزية لوكيل الرقابة والتدقيق (سجل).
     """
 
-    def __init__(self, logs_dir: Optional[Path] = None):
+    def __init__(self, logs_dir: Optional[Path] = None, *, operation_visible=None):
         self.logs_dir = logs_dir or LOGS_DIR
+        self.operation_visible = operation_visible
+
+    def _audit_record_for_reader(self, record):
+        if self.operation_visible is not None:
+            if not self.operation_visible(record):
+                return None
+            record = {key: value for key, value in record.items()
+                      if key not in {"conversation_snippet", "original_request"}}
+        return self._mask_secrets(record)
+
+    @staticmethod
+    def _verification(value):
+        if value is True:
+            return {"verified": True, "label": "تم التحقق من الأثر", "details": "يوجد دليل تحقق صريح."}
+        if value is False:
+            return {"verified": False, "label": "التحقق غير ناجح", "details": "لم يؤكد السجل تطابق الأثر."}
+        return {"verified": None, "label": "التحقق غير مثبت", "details": "لا يوجد دليل تحقق كافٍ لهذه العملية."}
+
+    def _domain_execution_label(self, execution_status, verified):
+        labels = {"success": "نجح التنفيذ", "failed": "فشل التنفيذ", "inconclusive": "التنفيذ غير محسوم"}
+        return labels.get(execution_status) or self._verification(verified)["label"]
 
     def collect_audit_logs(self) -> List[Dict[str, Any]]:
         """قراءة ودمج كافة سجلات التدقيق من ملفات logs."""
@@ -88,24 +145,27 @@ class SijilAuditService:
                             continue
                         try:
                             item = json.loads(line)
-                            item["_source_file"] = filename
-                            item["_domain"] = dom_key
-                            item["_domain_ar"] = dom_name_ar
-                            item["_line_number"] = line_idx
-                            all_records.append(item)
-                        except Exception:
-                            # في حال كانت أسطر نصية عادية
-                            all_records.append({
+                        except json.JSONDecodeError:
+                            item = {
                                 "timestamp": datetime.now(timezone.utc).isoformat(),
                                 "action": "SYSTEM_EVENT",
-                                "raw_message": line[:150],
-                                "_source_file": filename,
-                                "_domain": dom_key,
-                                "_domain_ar": dom_name_ar,
-                                "_line_number": line_idx,
-                            })
+                            }
+
+                        if not isinstance(item, dict):
+                            continue
+                        if dom_key == "agents":
+                            if self.operation_visible and not self.operation_visible({"operation_type": "operation", **item}):
+                                continue
+                        item = self._audit_record_for_reader(item)
+                        if item is None:
+                            continue
+                        item["_source_file"] = filename
+                        item["_domain"] = dom_key
+                        item["_domain_ar"] = dom_name_ar
+                        item["_line_number"] = line_idx
+                        all_records.append(item)
             except Exception as exc:
-                print(f"Warning reading audit log {filename}: {exc}", file=sys.stderr)
+                print(f"Warning reading audit log {filename}: {type(exc).__name__}", file=sys.stderr)
 
         # ترتيب السجلات تنازلياً حسب الوقت (الأحدث أولاً)
         def _get_ts(entry: Dict[str, Any]) -> str:
@@ -275,11 +335,11 @@ class SijilAuditService:
         """
         # 1. Playwright إن وجد
         try:
-            from playwright.sync_api import sync_playwright
+            from playwright.sync_api import Error as PlaywrightError, sync_playwright
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 page = browser.new_page()
-                page.goto(f"file:///{os.path.abspath(html_path).replace(chr(92), '/')}")
+                page.goto(html_path.resolve().as_uri())
                 page.wait_for_timeout(300)
                 pdf_bytes = page.pdf(
                     format="A4",
@@ -287,14 +347,14 @@ class SijilAuditService:
                     margin={"top": "10mm", "bottom": "12mm", "left": "10mm", "right": "10mm"},
                 )
                 browser.close()
-            with open(pdf_path, "wb") as f:
-                f.write(pdf_bytes)
-            if pdf_path.exists() and pdf_path.stat().st_size > 1000:
+            if _rendered_pdf(pdf_bytes):
+                pdf_path.write_bytes(pdf_bytes)
                 return pdf_bytes
-        except Exception:
+        except (ImportError, OSError, RuntimeError):
+            pass
+        except PlaywrightError:
             pass
 
-        # 2. Local Edge or Chrome headless
         candidate_browsers = [
             r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
             r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
@@ -304,35 +364,24 @@ class SijilAuditService:
             shutil.which("chrome"),
             shutil.which("chromium"),
         ]
-
-        browser_exe = None
-        for cand in candidate_browsers:
-            if cand and os.path.exists(cand):
-                browser_exe = cand
-                break
-
-        if browser_exe:
+        for browser_exe in dict.fromkeys(candidate_browsers):
+            if not browser_exe or not os.path.isfile(browser_exe):
+                continue
             try:
-                cmd = [
-                    browser_exe,
-                    "--headless",
-                    "--disable-gpu",
-                    "--no-pdf-header-footer",
-                    f"--print-to-pdf={pdf_path}",
-                    str(html_path),
-                ]
-                subprocess.run(cmd, capture_output=True, timeout=30)
-                if pdf_path.exists() and pdf_path.stat().st_size > 1000:
-                    with open(pdf_path, "rb") as f:
-                        return f.read()
-            except Exception as exc:
-                print(f"Browser PDF generation error: {exc}", file=sys.stderr)
-
-        # 3. Fallback placeholder
-        placeholder = b"%PDF-1.4\n%Fallback placeholder generated when no browser is available\n"
-        with open(pdf_path, "wb") as f:
-            f.write(placeholder)
-        return placeholder
+                with TemporaryDirectory(prefix="sijil-render-", dir=pdf_path.resolve().parent) as work:
+                    rendered = Path(work) / "report.pdf"
+                    subprocess.run([
+                        browser_exe, "--headless", "--disable-gpu", "--disable-background-networking",
+                        "--no-pdf-header-footer", f"--user-data-dir={Path(work) / 'profile'}",
+                        f"--print-to-pdf={rendered}", str(html_path.resolve()),
+                    ], capture_output=True, timeout=30, check=True)
+                    data = rendered.read_bytes()
+                    if _rendered_pdf(data):
+                        pdf_path.write_bytes(data)
+                        return data
+            except (OSError, subprocess.SubprocessError):
+                continue
+        raise SijilPdfUnavailable("تعذر توليد تقرير PDF صالح.")
 
     def generate_pdf_report(self, output_filename: Optional[str] = None) -> Tuple[str, bytes]:
         """
@@ -341,7 +390,7 @@ class SijilAuditService:
         summary = self.compile_audit_summary()
         html_content = self.generate_html_report(summary)
 
-        filename = output_filename or f"sijil_governance_report_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.pdf"
+        filename = output_filename or f"sijil_governance_report_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}.pdf"
         pdf_path = OUTPUT_DIR / filename
         html_path = OUTPUT_DIR / filename.replace(".pdf", ".html")
 
@@ -371,36 +420,102 @@ class SijilAuditService:
 
     @staticmethod
     def _mask_secrets(data: Any) -> Any:
-        """حجب الرموز السرية ومفاتيح الـ API وكلمات المرور والبيانات الشخصية غير الضرورية."""
-        if isinstance(data, dict):
-            masked: Dict[str, Any] = {}
-            for k, v in data.items():
-                k_lower = str(k).lower()
-                if any(sec in k_lower for sec in ("token", "password", "secret", "api_key", "cookie", "auth")):
-                    # إخفاء الرمز بالكامل أو عرض أول 4 أحرف فقط للتوثيق الرقابي
-                    if isinstance(v, str) and len(v) > 8:
-                        masked[k] = f"{v[:4]}•••••••• (محجوب أمنياً)"
-                    else:
-                        masked[k] = "•••••••• (محجوب أمنياً)"
-                elif any(sec in k_lower for sec in ("phone", "mobile", "jawwal")):
-                    # حجب أرقام الهواتف
-                    s = str(v)
-                    if len(s) >= 9:
-                        masked[k] = f"{s[:4]} *** {s[-3:]}"
-                    else:
-                        masked[k] = "***"
-                elif any(sec in k_lower for sec in ("iqama", "national_id", "identification")):
-                    s = str(v)
-                    if len(s) >= 8:
-                        masked[k] = f"{s[:3]}****{s[-3:]}"
-                    else:
-                        masked[k] = "****"
-                else:
-                    masked[k] = SijilAuditService._mask_secrets(v)
-            return masked
-        elif isinstance(data, list):
-            return [SijilAuditService._mask_secrets(item) for item in data]
-        return data
+        from agent_events_service import mask_audit_secrets
+
+        return mask_audit_secrets(data)
+
+    @staticmethod
+    def _writer_results_path(run_id: str) -> Optional[Path]:
+        filename = f"writer_results_{run_id}.jsonl"
+        return next((path for path in (ROOT_DIR / "output").rglob(filename) if path.name == filename), None)
+
+    def _writer_header_for_reader(self, path: Path, record):
+        if not isinstance(record, dict) or record.get("record_type") != "header":
+            return None
+        if self.operation_visible is not None and (
+            type(record.get("company_id")) is not int
+            or type(record.get("target_company_id")) is not int
+            or record["company_id"] != record["target_company_id"]
+            or not record.get("run_id")
+            or path.name != f"writer_results_{record['run_id']}.jsonl"
+        ):
+            return None
+        return self._audit_record_for_reader(record)
+
+    def _writer_record_for_reader(self, record):
+        # Rows and footers written into a verified ledger inherit its header.
+        if self.operation_visible is None or any(
+            key in record for key in ("session_owner", "session_target", "connection_id", "company_id")
+        ):
+            return self._audit_record_for_reader(record)
+        record = {key: value for key, value in record.items()
+                  if key not in {"conversation_snippet", "original_request"}}
+        return self._mask_secrets(record)
+
+    def _read_writer_results(
+        self, path: Optional[Path], *, include_rows: bool = True,
+    ) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+        header: Dict[str, Any] = {}
+        rows: List[Dict[str, Any]] = []
+        if path is None:
+            return (header, rows) if self.operation_visible is None else None
+        try:
+            with path.open(encoding="utf-8", errors="strict") as handle:
+                for line in handle:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        if self.operation_visible is not None and not header:
+                            return None
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    kind = record.get("record_type")
+                    if kind == "header":
+                        if header and self.operation_visible is not None:
+                            return None
+                        visible = self._writer_header_for_reader(path, record)
+                        if visible is None:
+                            return None
+                        header = visible
+                        if not include_rows:
+                            break
+                    elif kind == "row" and include_rows:
+                        if self.operation_visible is not None and not header:
+                            return None
+                        visible = self._writer_record_for_reader(record)
+                        if visible is not None:
+                            rows.append(visible)
+        except (OSError, UnicodeError):
+            return None
+        if self.operation_visible is not None and not header:
+            return None
+        return header, rows
+
+    def _recent_writer_batches(self):
+        root = ROOT_DIR / "output"
+        if not root.is_dir():
+            return
+        remaining = _MAX_RECENT_BATCH_ENTRIES
+        with os.scandir(root) as top:
+            for entry in top:
+                remaining -= 1
+                if remaining < 0:
+                    raise SijilBatchWindowUnavailable("تجاوز عدد مدخلات التدقيق حد الفحص الحديث.")
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                with os.scandir(entry.path) as children:
+                    for child in children:
+                        remaining -= 1
+                        if remaining < 0:
+                            raise SijilBatchWindowUnavailable("تجاوز عدد مدخلات التدقيق حد الفحص الحديث.")
+                        if not child.name.startswith("writer_results_") or not child.name.endswith(".jsonl"):
+                            continue
+                        if not child.is_file(follow_symlinks=False):
+                            continue
+                        results = self._read_writer_results(Path(child.path), include_rows=False)
+                        if results is not None and results[0]:
+                            yield results[0]
 
     def search_operations(self, query: str, company_id: Optional[int] = None) -> Dict[str, Any]:
         """
@@ -427,13 +542,77 @@ class SijilAuditService:
                 break
 
         matches: List[Dict[str, Any]] = []
+        agent_retrieval_error: Optional[Exception] = None
 
-        # 0. البحث في عمليات منظومة الوكلاء المباشرة (agent_events_service)
+        # 0. البحث في عمليات منظومة الوكلاء المباشرة مع تطبيق الصلاحيات قبل الحد والتقسيم
         try:
             from agent_events_service import get_events_service
             evt_srv = get_events_service()
-            recent_agent_ops = evt_srv.list_operations(limit=50)
-            for a_op in recent_agent_ops:
+            visible_candidates: Dict[str, Dict[str, Any]] = {}
+            recent_visible, _ = evt_srv.operations_page(50, 0, "", "all", visible=self.operation_visible)
+            for a_op in recent_visible:
+                oid = a_op.get("operation_id")
+                if oid:
+                    visible_candidates[oid] = a_op
+            if clean_q:
+                query_visible, _ = evt_srv.operations_page(50, 0, clean_q, "all", visible=self.operation_visible)
+                for a_op in query_visible:
+                    oid = a_op.get("operation_id")
+                    if oid:
+                        visible_candidates[oid] = a_op
+
+            direct_ids = [clean_q]
+            if q_lower.startswith("op-agents-"):
+                stripped = clean_q[10:]
+                if stripped and stripped not in direct_ids:
+                    direct_ids.append(stripped)
+            if clean_core and clean_core not in direct_ids and q_lower.startswith(("op_", "op-", "op-agents-")):
+                direct_ids.append(clean_core)
+            for cid in direct_ids:
+                if cid in visible_candidates:
+                    continue
+                direct_op = evt_srv.get_operation(cid)
+                if direct_op is None:
+                    op_log = self.logs_dir / "agent_operations_log.jsonl"
+                    if op_log.exists():
+                        found_evts = []
+                        with open(op_log, "r", encoding="utf-8", errors="ignore") as f:
+                            for line in f:
+                                line = line.strip()
+                                if not line:
+                                    continue
+                                try:
+                                    e = json.loads(line)
+                                except Exception:
+                                    continue
+                                if e.get("operation_id") == cid:
+                                    found_evts.append(e)
+                        if found_evts:
+                            first_e, last_e = found_evts[0], found_evts[-1]
+                            direct_op = {
+                                "operation_id": cid,
+                                "created_at": first_e.get("timestamp"),
+                                "updated_at": last_e.get("timestamp"),
+                                "user_query": first_e.get("user_query", first_e.get("description_ar", "عملية موثقة")),
+                                "operation_type": first_e.get("operation_type", "operation"),
+                                "session_owner": first_e.get("session_owner"),
+                                "session_target": first_e.get("session_target"),
+                                "chat_id": first_e.get("chat_id"),
+                                "status": last_e.get("status", "completed"),
+                                "status_label": last_e.get("status_label", "اكتمل"),
+                                "company_id": first_e.get("company_id"),
+                                "company_name": first_e.get("company_name"),
+                                "connection_id": first_e.get("connection_id", "default"),
+                                "requester": first_e.get("requester", "المستخدم"),
+                                "plan_id": last_e.get("plan_id"),
+                                "events": found_evts,
+                            }
+                if direct_op and (not self.operation_visible or self.operation_visible(direct_op)):
+                    visible_candidates[cid] = direct_op
+
+            for a_op in visible_candidates.values():
+                if self.operation_visible and not self.operation_visible(a_op):
+                    continue
                 op_id = str(a_op.get("operation_id") or "").lower()
                 p_id = str(a_op.get("plan_id") or "").lower()
                 u_q = str(a_op.get("user_query") or "").lower()
@@ -457,11 +636,12 @@ class SijilAuditService:
                         "target": a_op.get("user_query", "طلب المستخدم")[:40],
                         "timestamp": a_op.get("created_at", ""),
                         "status": a_op.get("status_label", "مكتملة"),
-                        "status_raw": a_op.get("status", "completed"),
+                        "status_raw": a_op.get("status") or "unverified",
                         "raw_record": a_op,
                     })
-        except Exception:
-            pass
+        except Exception as exc:
+            agent_retrieval_error = exc
+            print(f"Error searching agent_events_service: {type(exc).__name__}", file=sys.stderr)
 
         # 1. البحث في سجل الحذف والأرشفة المحكومة (deletion_audit_log.jsonl)
         del_log_path = self.logs_dir / "deletion_audit_log.jsonl"
@@ -473,7 +653,9 @@ class SijilAuditService:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(line)
+                            rec = self._audit_record_for_reader(json.loads(line))
+                            if rec is None:
+                                continue
                             p_id = str(rec.get("plan_id") or "").lower()
                             rec_id = rec.get("record_id")
                             action = rec.get("action", "")
@@ -536,6 +718,10 @@ class SijilAuditService:
                 or q_lower in r_id.lower()
                 or (clean_core and (r_id.lower() == clean_core or r_id.lower().startswith(clean_core) or clean_core in r_id.lower()))
             ):
+                if self.operation_visible is not None:
+                    results = self._read_writer_results(self._writer_results_path(r_id), include_rows=False)
+                    if results is None:
+                        continue
                 matches.append({
                     "identifier": f"run_{r_id}",
                     "source": "batch_run",
@@ -556,54 +742,35 @@ class SijilAuditService:
             fname = os.path.basename(w_file)
             r_id = fname.replace("writer_results_", "").replace(".jsonl", "")
             try:
-                with open(w_file, "r", encoding="utf-8", errors="ignore") as f:
-                    header = None
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-                        rec = json.loads(line)
-                        if rec.get("record_type") == "header":
-                            header = rec
-                        elif rec.get("record_type") == "row":
-                            emp_id = rec.get("odoo_employee_id")
-                            name = str(rec.get("attempted_name") or "")
-                            row_matched = False
-                            if is_numeric and emp_id == num_val:
-                                row_matched = True
-                            elif q_lower in name.lower():
-                                row_matched = True
-                            elif r_id.lower().startswith(q_lower):
-                                row_matched = True
-
-                            if row_matched:
-                                matches.append({
-                                    "identifier": f"writer_{r_id}_{rec.get('excel_row_number', 0)}",
-                                    "source": "writer_results",
-                                    "source_file": w_file,
-                                    "plan_id": r_id,
-                                    "operation_id": f"{r_id}-R{rec.get('excel_row_number')}",
-                                    "operation_type": "إنشاء موظف في Odoo",
-                                    "target": f"{name} (ID: {emp_id})",
-                                    "timestamp": header.get("executed_at", "") if header else "",
-                                    "status": "تم الإنشاء والتحقق 100%" if rec.get("verified") else "تم الإنشاء دون تحقق",
-                                    "status_raw": "created",
-                                    "raw_record": rec,
-                                    "header": header,
-                                })
+                results = self._read_writer_results(Path(w_file))
+                if results is None:
+                    continue
+                header, rows = results
+                for rec in rows:
+                    emp_id = rec.get("odoo_employee_id")
+                    name = str(rec.get("attempted_name") or "")
+                    if not ((is_numeric and emp_id == num_val) or q_lower in name.lower() or r_id.lower().startswith(q_lower)):
+                        continue
+                    matches.append({
+                        "identifier": f"writer_{r_id}_{rec.get('excel_row_number', 0)}",
+                        "source": "writer_results",
+                        "source_file": w_file,
+                        "plan_id": r_id,
+                        "operation_id": f"{r_id}-R{rec.get('excel_row_number')}",
+                        "operation_type": "إنشاء موظف في Odoo",
+                        "target": f"{name} (ID: {emp_id})",
+                        "timestamp": header.get("executed_at", ""),
+                        "status": self._verification(rec.get("verified"))["label"],
+                        "status_raw": "created",
+                        "raw_record": rec,
+                        "header": header,
+                    })
             except Exception:
                 continue
 
         # 3. البحث في سجلات العمليات التشغيلية (إجازات، خطابات، إنذارات، مصاريف)
-        domain_logs = [
-            ("logs/leave_audit_log.jsonl", "leave", "طلب إجازة", "leave_id"),
-            ("logs/attendance_audit_log.jsonl", "attendance", "تسجيل حضور/انصراف", "attendance_id"),
-            ("logs/warning_audit_log.jsonl", "warning", "خطاب إنذار تأديبي", "warning_letter_id"),
-            ("logs/letter_audit_log.jsonl", "letter", "إصدار خطاب رسمي", "approval_request_id"),
-            ("logs/expense_audit_log.jsonl", "expense", "طلب مصروفات وعهدة", "expense_id"),
-        ]
-
-        for rel_path, dom_key, dom_title, id_field in domain_logs:
+        for dom_key, (filename, dom_title, id_field, _) in _DOMAIN_OPERATION_LOGS.items():
+            rel_path = f"logs/{filename}"
             full_path = self.logs_dir / Path(rel_path).name
             if not full_path.exists():
                 continue
@@ -614,16 +781,19 @@ class SijilAuditService:
                         if not line:
                             continue
                         try:
-                            rec = json.loads(line)
+                            rec = self._audit_record_for_reader(json.loads(line))
+                            if rec is None:
+                                continue
                             matched = False
                             # مطابقة المعرف
                             item_id = rec.get(id_field)
                             emp_id = rec.get("employee_id")
-                            ref_code = str(rec.get("reference_code") or rec.get("verification_code") or rec.get("approval_token") or "")
+                            ref_code = str(rec.get("reference_code") or rec.get("verification_code") or rec.get("reference") or "")
                             emp_name = str(rec.get("employee_name") or "")
-                            ident = f"{dom_key}_{l_idx}_{emp_id}".lower()
+                            ident = f"{dom_key}_{l_idx}_{item_id or emp_id}".lower()
+                            legacy_ident = f"{dom_key}_{l_idx}_{emp_id}".lower()
 
-                            if q_lower == ident or ident.startswith(q_lower):
+                            if ident.startswith(q_lower) or legacy_ident.startswith(q_lower):
                                 matched = True
                             elif is_numeric and (item_id == num_val or emp_id == num_val):
                                 matched = True
@@ -631,10 +801,12 @@ class SijilAuditService:
                                 matched = True
                             elif emp_name and q_lower in emp_name.lower():
                                 matched = True
-                            elif q_lower == f"{dom_key}_{l_idx}_{emp_id}".lower() or f"{dom_key}_{l_idx}_{emp_id}".lower().startswith(q_lower):
-                                matched = True
 
                             if matched:
+                                verified = rec.get("readback_verified")
+                                execution_status = rec.get("execution_status")
+                                status_raw = execution_status or ("verified" if verified is True else
+                                                                  "failed" if verified is False else "pending")
                                 matches.append({
                                     "identifier": f"{dom_key}_{l_idx}_{item_id or emp_id}",
                                     "source": rel_path,
@@ -643,16 +815,18 @@ class SijilAuditService:
                                     "plan_id": ref_code or f"{dom_key}_{item_id}",
                                     "operation_id": str(item_id or l_idx),
                                     "operation_type": dom_title,
-                                    "target": f"{emp_name or 'موظف'} (ID: {emp_id})",
+                                    "target": f"{emp_name or dom_title} (ID: {item_id or emp_id or '—'})",
                                     "timestamp": rec.get("timestamp", ""),
-                                    "status": "معتمد ومطابق" if rec.get("readback_verified", True) else "قيد المراجعة",
-                                    "status_raw": "verified" if rec.get("readback_verified", True) else "pending",
+                                    "status": self._domain_execution_label(execution_status, verified),
+                                    "status_raw": status_raw,
+                                    "readback_verified": verified,
+                                    "verification_status": rec.get("verification_status"),
                                     "raw_record": rec,
                                 })
                         except Exception:
                             continue
             except Exception as exc:
-                print(f"Error reading {rel_path}: {exc}", file=sys.stderr)
+                print(f"Error reading {rel_path}: {type(exc).__name__}", file=sys.stderr)
 
         # إزالة التكرار بناءً على الـ identifier
         unique_matches: List[Dict[str, Any]] = []
@@ -668,8 +842,15 @@ class SijilAuditService:
 
         unique_matches.sort(key=_ts_key, reverse=True)
 
-        # سيناريوهات الإرجاع (المطابقة الفردية، التعدد، عدم الوجود)
+        # سيناريوهات الإرجاع (المطابقة الفردية، التعدد، تعذّر الاسترجاع، عدم الوجود)
         if not unique_matches:
+            if agent_retrieval_error is not None:
+                return {
+                    "status": "error",
+                    "match_type": "error",
+                    "message": "تعذّر استرجاع سجلات العمليات بسبب خطأ في القراءة.",
+                    "query": clean_q,
+                }
             return {
                 "status": "not_found",
                 "match_type": "none",
@@ -726,6 +907,7 @@ class SijilAuditService:
                         except Exception:
                             continue
 
+            matched_rec = self._audit_record_for_reader(matched_rec) if matched_rec else None
             if not matched_rec:
                 raise ValueError("لم يُعثر على تفاصيل سجل الحذف المطلوب.")
 
@@ -735,14 +917,15 @@ class SijilAuditService:
                 "unarchive": "استرجاع من الأرشيف (Unarchive / Reactivate)",
                 "delete": "حذف نهائي محكوم (Controlled Delete)",
             }
-            status_raw = matched_rec.get("status", "success")
+            status_raw = matched_rec.get("status") or "unverified"
             status_ar_map = {
                 "success": "ناجحة وموثقة",
                 "odoo_rejected": "مرفوضة من Odoo (حماية التكامل المرجعي)",
                 "failed": "فشلت العملية",
             }
 
-            is_success = (status_raw == "success")
+            verification = self._verification(matched_rec.get("readback_verified"))
+            is_success = status_raw == "success" and verification["verified"] is True
             ts = matched_rec.get("timestamp", "")
             rec_id = matched_rec.get("record_id", "—")
             model = matched_rec.get("model", "hr.employee")
@@ -816,10 +999,10 @@ class SijilAuditService:
                     "agent_role": "وكيل الكتابة المعتمد والمنفذ الحصري",
                     "timestamp": ts,
                     "title": f"إرسال أمر {action} إلى خادم Odoo",
-                    "description": "تم استدعاء بوابة الكتابة المعتمدة. " + ("تم رفض الحذف من Odoo لحماية قيود التكامل المرجعي." if not is_success else "تم تنفيذ التعديل بنجاح."),
+                    "description": "دليل التنفيذ المسجل في سجل التدقيق.",
                     "inputs": f"write_record / delete_single_record (id={rec_id})",
-                    "outputs": matched_rec.get("error") if not is_success else "استجابة Odoo: تم التنفيذ بنجاح.",
-                    "status": "error" if not is_success else "success",
+                    "outputs": matched_rec.get("error") or verification["label"],
+                    "status": "success" if is_success else "warning",
                     "source": "katib_service.py",
                 },
                 {
@@ -828,10 +1011,10 @@ class SijilAuditService:
                     "agent_role": "وكيل التحقق المستقل",
                     "timestamp": ts,
                     "title": "التحقق المستقل بعد التنفيذ (Readback Verification)",
-                    "description": "التحقق المستقل من السجل في Odoo: لم يتم الحذف بسبب رفض الخادم." if not is_success else f"تم التحقق المستقل من خادم Odoo بنجاح وتأكيد الحالة المحدثة للسجل {rec_id}.",
+                    "description": verification["details"],
                     "inputs": f"model={model} • id={rec_id}",
-                    "outputs": "نتيجة التحقق: مطابق بنسبة 100% للواقع التقني.",
-                    "status": "warning" if not is_success else "success",
+                    "outputs": verification["label"],
+                    "status": "success" if verification["verified"] is True else "warning",
                     "source": "fahas_service.verify_record_status",
                 },
                 {
@@ -876,12 +1059,12 @@ class SijilAuditService:
                 "operation_type": action_ar_map.get(action, action),
                 "operation_type_code": action,
                 "final_status": status_ar_map.get(status_raw, status_raw),
-                "final_status_code": "success" if is_success else ("odoo_rejected" if status_raw == "odoo_rejected" else "failed"),
+                "final_status_code": matched_rec.get("execution_status") or (status_raw if status_raw != "success" or is_success else "unverified"),
                 "scope": {
                     "connection_id": "default",
-                    "database": "odooprosys-hr19-main-37916265",
-                    "company_id": 15,
-                    "company_name": "شركة النخبة الذكية للتقنية",
+                    "database": matched_rec.get("database"),
+                    "company_id": matched_rec.get("company_id"),
+                    "company_name": matched_rec.get("company_name"),
                     "model": model,
                     "model_label": model_label,
                     "target_record_id": rec_id,
@@ -899,14 +1082,11 @@ class SijilAuditService:
                 },
                 "execution_result": {
                     "success": is_success,
-                    "label": "تم التنفيذ بنجاح على خادم Odoo" if is_success else "رفض خادم Odoo العملية لحماية التكامل المرجعي",
-                    "details": matched_rec.get("error") or "تمت كتابة التعديل وتأكيده دون أخطاء.",
+                    "status": matched_rec.get("execution_status") or status_raw,
+                    "label": "تم التنفيذ والتحقق" if is_success else verification["label"],
+                    "details": matched_rec.get("error") or verification["details"],
                 },
-                "verification_result": {
-                    "verified": True,
-                    "label": "مطابق 100% للواقع التقني بفحص مستقل عبر «فاحص»",
-                    "details": "تم فحص السجل في Odoo والتأكد من تطابق حالته تماماً مع الإجراء الرقابي المتخذ.",
-                },
+                "verification_result": verification,
                 "timeline": timeline,
                 "conversation": {
                     "available": has_conv,
@@ -924,21 +1104,18 @@ class SijilAuditService:
         # 2. حالة تشغيلات الدفعات واستيراد الموظفين (run_...)
         elif prefix == "run" or prefix == "writer":
             r_id = parts[1]
+            results = self._read_writer_results(self._writer_results_path(r_id))
+            if results is None:
+                raise ValueError("لم يُعثر على سجل مطابق للمعرف المدخل.")
+            writer_header, writer_rows = results
             dry_report_path = None
-            writer_file_path = None
-
             # البحث عن مجلد الدفعة
             cand_dirs = glob.glob(str(ROOT_DIR / "output" / f"{r_id}*"))
-            if cand_dirs:
+            if cand_dirs and self.operation_visible is None:
                 d_cand = cand_dirs[0]
                 rp = Path(d_cand) / "dry_run_report.json"
                 if rp.exists():
                     dry_report_path = rp
-
-            # البحث عن ملف الكاتب
-            wf_cands = glob.glob(str(ROOT_DIR / "output" / "**" / f"writer_results_{r_id}.jsonl"), recursive=True)
-            if wf_cands:
-                writer_file_path = Path(wf_cands[0])
 
             dry_data = {}
             if dry_report_path and dry_report_path.exists():
@@ -948,22 +1125,30 @@ class SijilAuditService:
                 except Exception:
                     pass
 
-            writer_header = {}
-            writer_rows = []
-            if writer_file_path and writer_file_path.exists():
-                try:
-                    with open(writer_file_path, "r", encoding="utf-8") as f:
-                        for line in f:
-                            rec = json.loads(line)
-                            if rec.get("record_type") == "header":
-                                writer_header = rec
-                            elif rec.get("record_type") == "row":
-                                writer_rows.append(rec)
-                except Exception:
-                    pass
+            if prefix == "writer" and not any(
+                str(row.get("excel_row_number", 0)) == "_".join(parts[2:]) for row in writer_rows
+            ):
+                raise ValueError("لم يُعثر على سجل مطابق للمعرف المدخل.")
 
             ts = writer_header.get("executed_at") or dry_data.get("generated_at") or "2026-10-01T00:00:00Z"
-            approver = writer_header.get("approved_by") or "khaled (المعتمد البشري)"
+            approver = writer_header.get("approved_by") or "غير مسجل"
+            created = [row for row in writer_rows if row.get("status") == "created"]
+            evidence = [row.get("verified") for row in created]
+            verification = self._verification(
+                False if any(value is False for value in evidence)
+                else True if evidence and all(value is True for value in evidence) else None
+            )
+            unknown = any(row.get("status") == "outcome_uncertain" for row in writer_rows)
+            unknown |= any(value is not True and value is not False for value in evidence)
+            verified_count = sum(value is True for value in evidence)
+            if unknown:
+                execution_status = "inconclusive"
+            elif writer_rows and verified_count == len(writer_rows):
+                execution_status = "completed"
+            elif verified_count or created:
+                execution_status = "partial" if verified_count else "failed"
+            else:
+                execution_status = "failed"
 
             # بناء الخط الزمني للدفعة
             timeline = [
@@ -1035,8 +1220,8 @@ class SijilAuditService:
                     "title": "مطابقة السجلات المنشأة في Odoo حقلاً بحقل",
                     "description": "فحص القراءة المستقل الراجع (Readback Verification) للتأكد من وجود الموظف وتطابق كافة حقوله.",
                     "inputs": "قراءة كل معرف مُنشأ من Odoo",
-                    "outputs": "نسبة التحقق والمطابقة: 100% بنجاح تام.",
-                    "status": "success",
+                    "outputs": verification["label"],
+                    "status": "success" if verification["verified"] is True else "warning",
                     "source": "writer.py (verify_employee)",
                 },
                 {
@@ -1059,7 +1244,7 @@ class SijilAuditService:
                     "name": r.get("attempted_name"),
                     "email": r.get("attempted_work_email"),
                     "odoo_id": r.get("odoo_employee_id"),
-                    "verified": r.get("verified", True),
+                    "verified": self._verification(r.get("verified"))["verified"],
                     "status": r.get("status", "created"),
                 }
                 for r in writer_rows
@@ -1075,13 +1260,12 @@ class SijilAuditService:
                 "plan_version": "v1.0 (معتمدة رسمياً)",
                 "operation_type": "إنشاء واستيراد موظفين (Batch Onboarding)",
                 "operation_type_code": "create_batch",
-                "final_status": "تم التنفيذ والتحقق 100%",
-                "final_status_code": "success",
+                "final_status": verification["label"],
+                "final_status_code": execution_status,
                 "scope": {
                     "connection_id": "default",
-                    "database": writer_header.get("odoo_db", "odooprosys-hr19-main-37916265"),
-                    "company_id": 15,
-                    "company_name": "شركة النخبة الذكية للتقنية",
+                    "database": writer_header.get("odoo_db"),
+                    "company_id": writer_header.get("target_company_id"),
                     "model": "hr.employee",
                     "model_label": "سجل الموظفين (hr.employee)",
                     "target_record_id": f"الدفعة {r_id[:8]}",
@@ -1098,15 +1282,11 @@ class SijilAuditService:
                     "timezone": "UTC (توقيت غرينتش الموحد)",
                 },
                 "execution_result": {
-                    "success": True,
-                    "label": f"تم إنشاء {len(writer_rows)} موظف في Odoo بنجاح",
-                    "details": f"تم استيفاء الشروط واعتماد الدفعة بالكامل وتنفيذها بواسطة كاتب.",
+                    "success": execution_status == "completed", "status": execution_status,
+                    "label": f"عدد الصفوف المطابقة المثبتة: {verified_count} من {len(writer_rows)}",
+                    "details": verification["details"],
                 },
-                "verification_result": {
-                    "verified": True,
-                    "label": "مطابق 100% بفحص مستقل (فاحص)",
-                    "details": "تمت قراءة كافة السجلات المنشأة حقلاً بحقل من قاعدة بيانات Odoo وتأكيد مطابقتها التامة.",
-                },
+                "verification_result": verification,
                 "timeline": timeline,
                 "conversation": {
                     "available": False,
@@ -1160,7 +1340,9 @@ class SijilAuditService:
                         "created_at": first_e.get("timestamp"),
                         "updated_at": last_e.get("timestamp"),
                         "user_query": first_e.get("description_ar", "عملية منظومة الوكلاء"),
-                        "operation_type": first_e.get("event_type", "query"),
+                        "operation_type": first_e.get("operation_type", "operation"),
+                        "session_owner": first_e.get("session_owner"),
+                        "session_target": first_e.get("session_target"),
                         "status": last_e.get("status", "completed"),
                         "status_label": last_e.get("status_label", "اكتمل"),
                         "company_id": first_e.get("company_id", 15),
@@ -1174,6 +1356,8 @@ class SijilAuditService:
             if not agent_op:
                 raise ValueError(f"لم يُعثر على تفاصيل عملية الوكلاء: {ident}")
 
+            if self.operation_visible and not self.operation_visible(agent_op):
+                raise ValueError("العملية غير متاحة.")
             events = agent_op.get("events", [])
             ts_start = agent_op.get("created_at") or (events[0].get("timestamp") if events else "2026-10-08T00:00:00Z")
             ts_end = agent_op.get("updated_at") or (events[-1].get("timestamp") if events else ts_start)
@@ -1199,6 +1383,16 @@ class SijilAuditService:
                 })
 
             final_status_code = agent_op.get("status", "completed")
+            outcome = agent_op.get("result")
+            if isinstance(outcome, dict) and "readback_verified" in outcome:
+                evidence = outcome["readback_verified"]
+            else:
+                evidence = next(
+                    (event["metadata"]["readback_verified"] for event in reversed(agent_op.get("events") or [])
+                     if event.get("event_type") == "approval_execution_result"
+                     and isinstance(event.get("metadata"), dict) and "readback_verified" in event["metadata"]),
+                    None,
+                )
             is_success = final_status_code in ("completed", "success")
 
             digest_src = f"{ident}:{ts_start}:{final_status_code}:{len(events)}"
@@ -1211,13 +1405,13 @@ class SijilAuditService:
                 "plan_version": "v1.0 (معتمدة)",
                 "operation_type": f"عملية وكلاء ({agent_op.get('operation_type', 'استعلام وتنسيق')})",
                 "operation_type_code": agent_op.get("operation_type", "agents_op"),
-                "final_status": agent_op.get("status_label", "مكتملة وموثقة"),
-                "final_status_code": "success" if is_success else "failed",
+                "final_status": agent_op.get("status_label") or "الحالة غير مسجلة",
+                "final_status_code": final_status_code,
                 "scope": {
                     "connection_id": agent_op.get("connection_id", "default"),
-                    "database": "odooprosys-hr19-main-37916265",
-                    "company_id": agent_op.get("company_id", 15),
-                    "company_name": agent_op.get("company_name", "شركة النخبة الذكية للتقنية"),
+                    "database": agent_op.get("database"),
+                    "company_id": agent_op.get("company_id"),
+                    "company_name": agent_op.get("company_name"),
                     "model": "hr.employee",
                     "model_label": "سجل الموظفين والعمليات (Odoo HR)",
                     "target_record_id": agent_op.get("plan_id", ident),
@@ -1238,11 +1432,7 @@ class SijilAuditService:
                     "label": "تم تنفيذ مجريات العملية بنجاح" if is_success else "تعذر إكمال العملية أو تم إيقافها",
                     "details": agent_op.get("error") or "تمت معالجة كافة الخطوات وتوثيقها دون انقطاع.",
                 },
-                "verification_result": {
-                    "verified": True,
-                    "label": "مطابق 100% للواقع التقني بسجلات التدقيق",
-                    "details": "تم توثيق كافة الأحداث والتحقق المستقل بعد التنفيذ.",
-                },
+                "verification_result": self._verification(evidence),
                 "timeline": timeline,
                 "conversation": {
                     "available": True,
@@ -1268,37 +1458,32 @@ class SijilAuditService:
         else:
             dom_key = prefix
             line_target = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
-            filename_map = {
-                "leave": "leave_audit_log.jsonl",
-                "attendance": "attendance_audit_log.jsonl",
-                "warning": "warning_audit_log.jsonl",
-                "letter": "letter_audit_log.jsonl",
-                "expense": "expense_audit_log.jsonl",
-            }
-            fname = filename_map.get(dom_key, "leave_audit_log.jsonl")
+            definition = _DOMAIN_OPERATION_LOGS.get(dom_key)
+            if definition is None:
+                raise ValueError("لم يُعثر على سجل مطابق للمعرف المدخل.")
+            fname, op_label, id_field, default_model = definition
             fpath = self.logs_dir / fname
             matched_rec = {}
             if fpath.exists():
                 with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
                     for l_idx, line in enumerate(f, start=1):
                         if l_idx == line_target:
-                            matched_rec = json.loads(line)
+                            matched_rec = self._audit_record_for_reader(json.loads(line))
                             break
 
+            if not matched_rec:
+                raise ValueError("لم يُعثر على سجل مطابق للمعرف المدخل.")
+            model = str(matched_rec.get("model") or "").strip() or default_model
+            verification = self._verification(matched_rec.get("readback_verified"))
             ts = matched_rec.get("timestamp", datetime.now(timezone.utc).isoformat())
             emp_name = matched_rec.get("employee_name", f"موظف #{matched_rec.get('employee_id', '—')}")
             emp_id = matched_rec.get("employee_id", "—")
-            ref_code = matched_rec.get("reference_code") or matched_rec.get("verification_code") or matched_rec.get("approval_token") or f"{dom_key}_{line_target}"
+            ref_code = matched_rec.get("reference_code") or matched_rec.get("verification_code") or matched_rec.get("reference") or f"{dom_key}_{line_target}"
 
-            dom_labels = {
-                "leave": "طلب إجازة",
-                "attendance": "حضور وانصراف",
-                "warning": "خطاب إنذار تأديبي",
-                "letter": "إصدار خطاب رسمي",
-                "expense": "مصروفات وعهدة",
-            }
-            op_label = dom_labels.get(dom_key, f"عملية {dom_key}")
-
+            execution_status = matched_rec.get("execution_status")
+            final_code = execution_status or matched_rec.get("status") or "unverified"
+            final_label = self._domain_execution_label(execution_status, verification["verified"])
+            target_id = matched_rec.get(id_field)
             timeline = [
                 {
                     "stage": "الطلب الأولي",
@@ -1342,10 +1527,11 @@ class SijilAuditService:
                     "agent_role": "وكلاء التنفيذ والتحقق",
                     "timestamp": ts,
                     "title": "تنفيذ العملية في Odoo والتحقق المستقل",
-                    "description": "تم تسجيل العملية في Odoo ومطابقتها فحصاً راجعاً بنسبة 100%.",
+                    "description": verification["details"],
                     "inputs": "قيد العملية",
-                    "outputs": "مطابق 100%",
-                    "status": "success",
+                    "outputs": verification["label"],
+                    "status": ("success" if verification["verified"] is True else
+                               "failed" if verification["verified"] is False else "warning"),
                     "source": f"logs/{fname}",
                 },
                 {
@@ -1372,16 +1558,16 @@ class SijilAuditService:
                 "plan_version": "v1.0 (معتمدة)",
                 "operation_type": op_label,
                 "operation_type_code": dom_key,
-                "final_status": "معتمدة ومطابقة 100%",
-                "final_status_code": "success",
+                "final_status": final_label,
+                "final_status_code": final_code,
                 "scope": {
-                    "connection_id": "default",
-                    "database": "odooprosys-hr19-main-37916265",
-                    "company_id": 15,
-                    "company_name": "شركة النخبة الذكية للتقنية",
-                    "model": f"hr.{dom_key}",
+                    "connection_id": matched_rec.get("connection_id") or "default",
+                    "database": matched_rec.get("database"),
+                    "company_id": matched_rec.get("company_id"),
+                    "company_name": matched_rec.get("company_name"),
+                    "model": model,
                     "model_label": f"سجل {op_label}",
-                    "target_record_id": emp_id,
+                    "target_record_id": target_id,
                     "target_record_name": emp_name,
                 },
                 "actors": {
@@ -1395,15 +1581,12 @@ class SijilAuditService:
                     "timezone": "UTC (توقيت غرينتش الموحد)",
                 },
                 "execution_result": {
-                    "success": True,
-                    "label": "تم التنفيذ والاعتماد في Odoo بنجاح",
-                    "details": "تم توثيق القيد واعتماده بموجب رمز التفويض.",
+                    "success": (execution_status == "success" if execution_status else verification["verified"] is True),
+                    "status": final_code,
+                    "label": final_label,
+                    "details": verification["details"],
                 },
-                "verification_result": {
-                    "verified": matched_rec.get("readback_verified", True),
-                    "label": "مطابق 100% بفحص مستقل (فاحص)",
-                    "details": "تم فحص السجل ومطابقته بقاعدة بيانات Odoo عبر فحص القراءة المستقل.",
-                },
+                "verification_result": verification,
                 "timeline": timeline,
                 "conversation": {
                     "available": False,
@@ -1432,7 +1615,9 @@ class SijilAuditService:
                     if not line.strip():
                         continue
                     try:
-                        rec = json.loads(line)
+                        rec = self._audit_record_for_reader(json.loads(line))
+                        if rec is None:
+                            continue
                         ops.append({
                             "identifier": f"del_{rec.get('plan_id', line_idx)}",
                             "plan_id": rec.get("plan_id"),
@@ -1448,19 +1633,13 @@ class SijilAuditService:
                         continue
 
         # 2. Batch runs
-        run_dirs = glob.glob(str(ROOT_DIR / "output" / "*_2026*"))
-        for r_dir in run_dirs[:15]:
-            dirname = os.path.basename(r_dir)
-            parts = dirname.split("_")
-            r_id = parts[0]
-            raw_ts = parts[1] if len(parts) > 1 else ""
-            # convert "20261007T061335Z" → "2026-10-07T06:13:35Z"
-            if raw_ts and len(raw_ts) >= 15 and "T" in raw_ts and "-" not in raw_ts:
-                d, t = raw_ts.split("T", 1)
-                t = t.rstrip("Z")
-                iso_ts = f"{d[0:4]}-{d[4:6]}-{d[6:8]}T{t[0:2]}:{t[2:4]}:{t[4:6]}Z"
-            else:
-                iso_ts = raw_ts
+        batches = {}
+        for header in self._recent_writer_batches():
+            run_id = header.get("run_id")
+            if isinstance(run_id, str):
+                timestamp = str(header.get("executed_at") or "")
+                batches[run_id] = max(timestamp, batches.get(run_id, ""))
+        for r_id, iso_ts in sorted(batches.items()):
             ops.append({
                 "identifier": f"run_{r_id}",
                 "plan_id": r_id,
@@ -1469,15 +1648,16 @@ class SijilAuditService:
                 "action": "import_batch",
                 "target": f"دفعة استيراد {r_id[:8]}",
                 "timestamp": iso_ts,
-                "status": "مكتملة ومحققة 100%",
-                "status_raw": "success",
+                "status": "راجع تفاصيل التنفيذ والتحقق",
+                "status_raw": "review",
             })
 
-        # 3. Warnings & Letters
+        # 3. Warnings, Letters, Leaves & Expenses
         for fname, op_type, act in [
             ("warning_audit_log.jsonl", "إنذار تأديبي", "warning"),
             ("letter_audit_log.jsonl", "خطاب رسمي", "letter"),
             ("leave_audit_log.jsonl", "طلب إجازة", "leave"),
+            ("expense_audit_log.jsonl", "طلب مصروفات وعهدة", "expense"),
         ]:
             fpath = self.logs_dir / fname
             if fpath.exists():
@@ -1486,9 +1666,21 @@ class SijilAuditService:
                         if not line.strip():
                             continue
                         try:
-                            rec = json.loads(line)
+                            rec = self._audit_record_for_reader(json.loads(line))
+                            if rec is None:
+                                continue
                             emp = rec.get("employee_name") or f"موظف #{rec.get('employee_id')}"
-                            p_id = rec.get("reference_code") or rec.get("verification_code") or rec.get("approval_token") or f"{act}_{l_idx}"
+                            p_id = rec.get("reference_code") or rec.get("verification_code") or f"{act}_{l_idx}"
+                            execution_status = rec.get("execution_status")
+                            verified = rec.get("readback_verified")
+                            if execution_status is not None or verified is not None:
+                                status_label = self._domain_execution_label(execution_status, verified)
+                                status_raw = execution_status or (
+                                    "success" if verified is True else "failed" if verified is False else "unverified"
+                                )
+                            else:
+                                status_label = "معتمد ومطابق"
+                                status_raw = "success"
                             ops.append({
                                 "identifier": f"{act}_{l_idx}_{rec.get('employee_id')}",
                                 "plan_id": p_id,
@@ -1497,8 +1689,8 @@ class SijilAuditService:
                                 "action": act,
                                 "target": emp,
                                 "timestamp": rec.get("timestamp", ""),
-                                "status": "معتمد ومطابق",
-                                "status_raw": "success",
+                                "status": status_label,
+                                "status_raw": status_raw,
                             })
                         except Exception:
                             continue
@@ -1543,7 +1735,7 @@ class SijilAuditService:
                     <td class="mono">{r.get('email', '—')}</td>
                     <td class="text-center mono bold">{r.get('odoo_id', '—')}</td>
                     <td class="text-center">
-                        <span class="badge badge-success">مطابق 100%</span>
+                        <span>{self._verification(r.get('verified'))['label']}</span>
                     </td>
                 </tr>
                 """)
@@ -1674,7 +1866,7 @@ class SijilAuditService:
 
         html_template = self._render_template("operation_report.html", context)
 
-        filename = output_filename or f"sijil_operation_report_{identifier}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.pdf"
+        filename = output_filename or f"sijil_operation_report_{identifier}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid4().hex}.pdf"
         # تنظيف اسم الملف من أي محارف غير صالحة
         filename = re.sub(r'[^\w\.-]', '_', filename)
         pdf_path = OUTPUT_DIR / filename

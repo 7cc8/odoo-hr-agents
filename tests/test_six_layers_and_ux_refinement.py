@@ -137,16 +137,22 @@ def test_budget_limiter():
     assert "سقف استهلاك التوكنات" in err2
 
 
-def test_cost_auditor_and_endpoint(client):
+def test_cost_auditor_and_endpoint(client, monkeypatch, tmp_path):
     """التحقق من مسار القياس عن بعد والتكلفة /api/telemetry/cost."""
-    ca = CostAuditor.get_instance()
-    ca.record_usage("chat_t1", "op_t1", "seraj", "qwen3.5:9b", "local", 100, 50, 150.0)
-    ca.record_usage("chat_t1", "op_t2", "seraj", "gemini-3.8-flash", "cloud", 200, 100, 300.0)
+    ca = CostAuditor(db_path=str(tmp_path / "telemetry.db"))
+    monkeypatch.setattr(CostAuditor, "_instance", ca)
+    ca.record_model_response("ollama", "qwen-test", {"total_tokens": 150}, 150.0)
+    ca.record_model_response("fixture-cloud", "fixture-model", {"total_tokens": 300}, 300.0)
 
-    res = client.get("/api/telemetry/cost")
+    from tests.conftest import TEST_WRITE_TOKEN
+
+    res = client.get("/api/telemetry/cost", headers={"X-API-Key": TEST_WRITE_TOKEN})
     assert res.status_code == 200
     data = res.json()
     assert data["status"] == "success"
-    assert data["total_requests"] >= 2
-    assert data["total_tokens"] >= 450
+    assert data["total_requests"] == 2
+    assert data["usage_reported_requests"] == 2
+    assert data["total_tokens"] == 450
+    assert data["total_cost_usd"] is None
+    assert data["by_provider"]["ollama"]["cost_usd"] == 0.0
 

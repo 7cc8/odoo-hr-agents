@@ -220,11 +220,12 @@ class TestDisciplinaryService(unittest.TestCase):
         token = dry_res.approval_token
 
         self.mock_gateway.create_disciplinary_action.return_value = 999
-        self.mock_gateway.read_disciplinary_action.return_value = {
-            "id": 999,
-            "name": dry_res.name,
-            "number_of_days": 2.0,
-        }
+        def read_record(record_id, **_kwargs):
+            values = self.mock_gateway.create_disciplinary_action.call_args.kwargs
+            return {"id": record_id, "employee_name": [values["employee_id"], "موظف"],
+                    **{key: values[key] for key in ("name", "discipline_date", "category_type", "occurrence",
+                                                  "state", "number_of_days", "amount")}}
+        self.mock_gateway.read_disciplinary_action.side_effect = read_record
 
         exec_res = self.service.apply_disciplinary_action(
             approval_token=token,
@@ -240,7 +241,43 @@ class TestDisciplinaryService(unittest.TestCase):
         self.assertTrue(Path(self.audit_log_file).exists())
         log_content = Path(self.audit_log_file).read_text(encoding="utf-8")
         self.assertIn("999", log_content)
-        self.assertIn(token, log_content)
+        self.assertNotIn(token, log_content)
+        record = json.loads(log_content.splitlines()[-1])
+        self.assertEqual(record["action_id"], 999)
+        self.assertEqual(record["reference"], dry_res.name)
+
+    def test_id_only_or_wrong_amount_is_not_verified(self):
+        self.mock_repo.get_employee.return_value = {
+            "id": 15, "name": "Synthetic employee", "department_id": [3, "Fixture department"],
+        }
+        self.mock_repo.get_employee_disciplinary_actions.return_value = []
+        self.mock_gateway.create_disciplinary_action.return_value = 999
+
+        for observed, status, verified in (("id-only", "inconclusive", None), ("wrong", "failed", False)):
+            with self.subTest(observed=observed):
+                preview = self.service.dry_run_disciplinary_action(
+                    employee_id=15, discipline_date="2026-10-06", discipline_reason="Synthetic",
+                    number_of_days=1.0, daily_wage=200.0,
+                )
+                self.assertTrue(preview.is_valid)
+
+                def read_record(record_id, **_kwargs):
+                    if observed == "id-only":
+                        return {"id": record_id}
+                    values = self.mock_gateway.create_disciplinary_action.call_args.kwargs
+                    return {"id": record_id, "employee_name": [15, "Synthetic employee"], "amount": 999.0,
+                            **{key: values[key] for key in ("name", "discipline_date", "category_type",
+                                                          "occurrence", "state", "number_of_days")}}
+
+                self.mock_gateway.read_disciplinary_action.side_effect = read_record
+                result = self.service.apply_disciplinary_action(preview.approval_token)
+                self.assertFalse(result.success)
+                self.assertEqual(result.action_id, 999)
+                self.assertEqual(result.execution_status, status)
+                self.assertIs(result.readback_verified, verified)
+                latest = json.loads(Path(self.audit_log_file).read_text(encoding="utf-8").splitlines()[-1])
+                self.assertEqual(latest["status"], status)
+                self.assertIs(latest["readback_verified"], verified)
 
     def test_api_disciplinary_endpoints(self):
         """اختبار تكامل نقاط نهاية FastAPI للجزاءات والمخالفات"""
@@ -248,6 +285,7 @@ class TestDisciplinaryService(unittest.TestCase):
         from web_service import app
         import web_service
 
+        self.addCleanup(setattr, web_service, "_global_disciplinary_service", web_service._global_disciplinary_service)
         web_service._global_disciplinary_service = self.service
         client = TestClient(app)
 
@@ -261,13 +299,15 @@ class TestDisciplinaryService(unittest.TestCase):
         }
         self.mock_repo.get_employee_disciplinary_actions.return_value = []
 
-        # 1. اختبار التصنيفات
-        resp_cat = client.get("/api/disciplinary/categories")
+        # The same operator authentication applies to reads and writes.
+        headers = {"X-API-Key": web_service.WRITE_API_TOKEN}
+        self.assertEqual(client.get("/api/disciplinary/categories").status_code, 401)
+        resp_cat = client.get("/api/disciplinary/categories", headers=headers)
         self.assertEqual(resp_cat.status_code, 200)
         self.assertEqual(resp_cat.json()["categories"][0]["code"], "ATTEND")
 
         # 2. اختبار ملخص الموظف
-        resp_sum = client.get("/api/disciplinary/summary/15")
+        resp_sum = client.get("/api/disciplinary/summary/15", headers=headers)
         self.assertEqual(resp_sum.status_code, 200)
         self.assertEqual(resp_sum.json()["summary"]["employee_name"], "عمر السالم")
 
@@ -279,7 +319,7 @@ class TestDisciplinaryService(unittest.TestCase):
             "number_of_days": 1.0,
             "daily_wage": 300.0,
         }
-        resp_dry = client.post("/api/disciplinary/dry-run", json=payload_dry)
+        resp_dry = client.post("/api/disciplinary/dry-run", json=payload_dry, headers=headers)
         self.assertEqual(resp_dry.status_code, 200)
         data_dry = resp_dry.json()
         self.assertEqual(data_dry["status"], "success")
@@ -288,9 +328,13 @@ class TestDisciplinaryService(unittest.TestCase):
 
         # 4. اختبار الاعتماد النهائي مع مفتاح API وكلمة 'تأكيد'
         self.mock_gateway.create_disciplinary_action.return_value = 555
-        self.mock_gateway.read_disciplinary_action.return_value = {"id": 555, "name": "DISC-TEST"}
+        def read_record(record_id, **_kwargs):
+            values = self.mock_gateway.create_disciplinary_action.call_args.kwargs
+            return {"id": record_id, "employee_name": [values["employee_id"], "موظف"],
+                    **{key: values[key] for key in ("name", "discipline_date", "category_type", "occurrence",
+                                                  "state", "number_of_days", "amount")}}
+        self.mock_gateway.read_disciplinary_action.side_effect = read_record
 
-        headers = {"X-API-Key": web_service.WRITE_API_TOKEN}
         resp_apply = client.post(
             "/api/disciplinary/apply",
             json={"approval_token": token, "confirmation_text": "تأكيد", "state": "action"},
@@ -305,3 +349,99 @@ class TestDisciplinaryService(unittest.TestCase):
 if __name__ == "__main__":
     unittest.main()
 
+
+
+def test_monthly_preview_reads_more_than_fifty_and_respects_period(tmp_path):
+    from unittest.mock import Mock
+
+    repo = Mock()
+    repo.get_employee.return_value = {"id": 71, "name": "Fixture"}
+    monthly = [
+        {"id": i, "discipline_date": "2026-10-01", "state": "action", "number_of_days": 0.08}
+        for i in range(1, 52)
+    ]
+    monthly += [
+        monthly[0],  # Duplicate observation of the same action.
+        {"id": 92, "discipline_date": "2026-09-30", "state": "action", "number_of_days": 5},
+        {"id": 93, "discipline_date": "2026-10-11", "state": "cancel", "number_of_days": 5},
+    ]
+    repo.get_employee_disciplinary_actions.side_effect = [monthly[:50], monthly]
+    gateway = Mock()
+    service = DisciplinaryService(repo, gateway, str(tmp_path / "audit.jsonl"))
+    result = service.dry_run_disciplinary_action(71, "2026-10-16", "Fixture", number_of_days=1)
+    assert not result.can_proceed and not result.approval_token
+    assert "5.08" in result.statutory_explanation_ar
+    query = repo.get_employee_disciplinary_actions.call_args.kwargs
+    assert (query["date_from"], query["date_to"]) == ("2026-10-01", "2026-10-31")
+    assert query["limit"] > 50
+    gateway.create_disciplinary_action.assert_not_called()
+
+
+def test_monthly_confirmation_consumes_token_on_drift_or_failed_read(tmp_path):
+    from unittest.mock import Mock
+
+    repo = Mock()
+    repo.get_employee.return_value = {"id": 71, "name": "Fixture"}
+    gateway = Mock()
+    service = DisciplinaryService(repo, gateway, str(tmp_path / "audit.jsonl"))
+    changed = [{"id": 2, "discipline_date": "2026-10-01", "state": "action", "number_of_days": 1}]
+    for observation in (changed, OSError("synthetic read failure")):
+        repo.get_employee_disciplinary_actions.side_effect = [[], [], observation]
+        preview = service.dry_run_disciplinary_action(71, "2026-10-16", "Fixture")
+        assert preview.can_proceed
+        assert not service.apply_disciplinary_action(preview.approval_token).success
+        assert not service.apply_disciplinary_action(preview.approval_token).success
+    gateway.create_disciplinary_action.assert_not_called()
+
+
+def test_monthly_preview_fails_closed_when_query_hits_bound(tmp_path):
+    from unittest.mock import Mock
+
+    repo = Mock()
+    repo.get_employee.return_value = {"id": 71, "name": "Fixture"}
+    repo.get_employee_disciplinary_actions.side_effect = lambda **kwargs: [
+        {"id": i, "discipline_date": "2026-10-01", "state": "cancel", "number_of_days": 0}
+        for i in range(kwargs.get("limit", 50))
+    ]
+    service = DisciplinaryService(repo, Mock(), str(tmp_path / "audit.jsonl"))
+    result = service.dry_run_disciplinary_action(71, "2026-10-16", "Fixture")
+    assert not result.can_proceed and not result.approval_token
+    assert "غير متحقق" in result.statutory_explanation_ar
+
+
+def test_monthly_approvals_are_serialized_across_service_instances(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from unittest.mock import Mock
+
+    repo = Mock()
+    repo.get_employee.return_value = {"id": 71, "name": "Fixture"}
+    rows = []
+    repo.get_employee_disciplinary_actions.side_effect = lambda **kwargs: list(rows)
+    gateway = Mock()
+
+    def create(**values):
+        rows.append({**values, "id": 19, "employee_name": values["employee_id"]})
+        return 19
+
+    gateway.create_disciplinary_action.side_effect = create
+    gateway.read_disciplinary_action.side_effect = lambda record_id: dict(rows[0])
+    services = [DisciplinaryService(repo, gateway, str(tmp_path / f"audit-{i}.jsonl")) for i in range(2)]
+    tokens = [
+        service.dry_run_disciplinary_action(71, "2026-10-16", "Fixture", number_of_days=3).approval_token
+        for service in services
+    ]
+    assert all(tokens)
+    start = Barrier(2, timeout=5)
+
+    def confirm(pair):
+        service, token = pair
+        start.wait()
+        return service.apply_disciplinary_action(token)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(confirm, zip(services, tokens)))
+    assert sum(result.success for result in results) == 1
+    assert sum(result.readback_verified is True for result in results) == 1
+    gateway.create_disciplinary_action.assert_called_once()
+    assert len(rows) == 1

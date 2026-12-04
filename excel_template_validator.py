@@ -557,7 +557,7 @@ def _extract_sheet_rows(
                 e_name = row_raw.get("name")
                 if e_name:
                     master_context.setdefault("declared_employees", []).append({
-                        "id": resolved_ids.get("employee_match_id") or f"pending_emp_{len(master_context.get('declared_employees', [])) + 1}",
+                        "id": f"pending_emp_{r_hash}",
                         "name": e_name,
                         "name_en": row_raw.get("name_en", ""),
                         "identification_id": row_raw.get("id_number", ""),
@@ -1059,28 +1059,6 @@ def _validate_row_by_domain(
                 reasons.append(f"تمت مطابقة القسم في Odoo: «{matched_dept.get('name')}» (معرف #{matched_dept.get('id')}).")
             else:
                 reasons.append(f"القسم «{dept_name}» غير مسجل في Odoo.")
-
-        # 6. إسناد المنشأة الافتراضية
-        companies = snapshot.get("companies", [])
-        if companies:
-            resolved_ids["company_id"] = companies[0].get("id", 1)
-
-        # 7. فحص مرحلة التوظيف ومسار كانبان في Odoo
-        STAGE_MAP_AR = {
-            "معتمد ومباشر": 6,   # Contract Signed
-            "عقد موقع": 6,
-            "عرض عمل مرسل": 5,   # Contract Proposal
-            "عرض عمل": 5,
-            "مقابلة مجدولة": 3,  # First Interview
-            "مقابلة أولى": 3,
-            "مقابلة ثانية": 4,  # Second Interview
-            "مقبول مبدئياً": 2,  # Qualification
-            "تأهيل": 2,
-            "جديد": 1,          # New
-        }
-        resolved_stage = STAGE_MAP_AR.get(raw_status, 1)
-        resolved_ids["stage_id"] = resolved_stage
-        reasons.append(f"تم توجيه المرشح إلى المرحلة رقم #{resolved_stage} في مسار التوظيف وفق حالة الملف («{raw_status or 'جديد'}»).")
 
         # 8. فحص الراتب
         try:

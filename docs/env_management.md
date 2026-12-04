@@ -1,7 +1,7 @@
 # سياسة إدارة `.env` وتدوير مفتاح API
 
 > آخر تحديث: أكتوبر 2026
-> ينطبق على: بيئة التعلم/الاختبار (`odooprosys-hr19-main-37916265`)
+> ينطبق على: بيئة التعلم/الاختبار (`example_db`)
 
 ---
 
@@ -11,9 +11,9 @@
 
 | المتغير         | الوصف                                    | مثال                                        |
 |-----------------|------------------------------------------|---------------------------------------------|
-| `ODOO_URL`      | رابط خادم Odoo                           | `https://odooprosys-hr19.odoo.com/`         |
-| `ODOO_DB`       | اسم قاعدة البيانات                       | `odooprosys-hr19-main-37916265`             |
-| `ODOO_USERNAME` | اسم المستخدم لحساب التكامل              | `khaled`                                    |
+| `ODOO_URL`      | رابط خادم Odoo                           | `https://odoo.example.invalid/`         |
+| `ODOO_DB`       | اسم قاعدة البيانات                       | `example_db`             |
+| `ODOO_USERNAME` | اسم المستخدم لحساب التكامل              | `operator@example.invalid`                                    |
 | `ODOO_API_KEY`  | مفتاح API (يُعامَل كسر)                  | *(لا يُعرض هنا — موجود فقط في `.env`)*       |
 
 ### قواعد الوصول
@@ -44,8 +44,8 @@
 
 ### خطوات التدوير اليدوي
 
-1. **ادخل إلى Odoo** بحساب `khaled` عبر المتصفح:
-   `https://odooprosys-hr19.odoo.com/web#action=base.action_res_users`
+1. **ادخل إلى Odoo** بحساب `operator@example.invalid` عبر المتصفح:
+   `https://odoo.example.invalid/web#action=base.action_res_users`
 
 2. **افتح ملف المستخدم** → تبويب "Account Security" أو "Preferences" → "API Keys".
 
@@ -88,7 +88,7 @@ python scripts/rotate_api_key.py --info
 
 ### الوضع الحالي (بيئة تعلّم)
 
-- الحساب: `khaled` (حساب شخصي، له صلاحيات كاملة)
+- الحساب: `operator@example.invalid` (حساب شخصي، له صلاحيات كاملة)
 - مقبول للبيئة التجريبية الحالية
 
 ### عند الانتقال للإنتاج (المرحلة 6 من `next_phase_plan.md`)
@@ -98,7 +98,7 @@ python scripts/rotate_api_key.py --info
 | الخيار | الوصف | مناسب لـ |
 |--------|-------|----------|
 | **حساب خدمة مخصص** | مستخدم Odoo جديد (مثل `hr-automation`) بصلاحيات محدودة على `hr.employee` و`hr.department` و`hr.job` و`res.company` فقط | الإنتاج |
-| **حساب شخصي** | يبقى `khaled` | البيئة التجريبية فقط |
+| **حساب شخصي** | يبقى `operator@example.invalid` | البيئة التجريبية فقط |
 
 **التوصية**: أنشئ حساب خدمة قبل المرحلة 6 بصلاحيات:
 - `hr.employee`: `create`, `read`

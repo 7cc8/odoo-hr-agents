@@ -8,17 +8,22 @@ Sijil audit ledger & reports, and multi-agent lifecycle operations and approvals
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack, contextmanager
+
+from execution_control import ExecutionStopped, check_execution, current_execution, execution_scope
 import hashlib
 import json
 import logging
 import os
+import re
 import time
 import uuid
+import xmlrpc.client
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -37,6 +42,7 @@ from api.common import (
     _get_upload_dir,
     _get_write_gateway_cls,
     audit_log_access,
+    read_excel_upload,
     verify_api_auth,
 )
 from odoo_config_manager import (
@@ -88,6 +94,7 @@ class AgentApprovalApiRequest(BaseModel):
     operation_id: Optional[str] = None
     plan_id: Optional[str] = None
     report_folder: Optional[str] = None
+    preview_hash: Optional[str] = None
     approved_by: Optional[str] = "مشغّل النظام"
     modified_payload: Optional[Dict[str, Any]] = None
 
@@ -381,6 +388,7 @@ def test_llm_settings_endpoint(payload: LLMTestRequest, request: Request) -> Dic
 @router.post("/api/settings/llm/start-local")
 def start_local_ollama_endpoint(request: Request) -> Dict[str, Any]:
     """تشغيل خادم Ollama المحلي في الخلفية فوراً والتحقق من صحته"""
+    verify_api_auth(request)
     audit_log_access("/api/settings/llm/start-local", request)
     from llm_config_manager import check_local_health, start_local_ollama_process
 
@@ -414,9 +422,10 @@ def start_local_ollama_endpoint(request: Request) -> Dict[str, Any]:
 @router.get("/api/sijil/summary")
 def get_sijil_summary_endpoint(request: Request) -> Dict[str, Any]:
     """Returns aggregated audit metrics compiled by agent Sijil."""
+    verify_api_auth(request)
     audit_log_access("/api/sijil/summary", request)
     from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
     summary = service.compile_audit_summary()
     return {"status": "success", "summary": summary}
 
@@ -424,19 +433,24 @@ def get_sijil_summary_endpoint(request: Request) -> Dict[str, Any]:
 @router.get("/api/sijil/report/html", response_class=HTMLResponse)
 def get_sijil_html_report_endpoint(request: Request) -> str:
     """Returns the executive dark-mode HTML audit report designed with Resend/Supabase styles."""
+    verify_api_auth(request)
     audit_log_access("/api/sijil/report/html", request)
     from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
     return service.generate_html_report()
 
 
 @router.get("/api/sijil/report/pdf")
 def get_sijil_pdf_report_endpoint(request: Request) -> FileResponse:
     """Generates and downloads the executive audit & governance PDF report via Playwright."""
+    verify_api_auth(request)
     audit_log_access("/api/sijil/report/pdf", request)
-    from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
-    pdf_path, _ = service.generate_pdf_report()
+    from sijil_audit_service import SijilAuditService, SijilPdfUnavailable
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
+    try:
+        pdf_path, _ = service.generate_pdf_report()
+    except SijilPdfUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return FileResponse(
         pdf_path,
         media_type="application/pdf",
@@ -454,9 +468,10 @@ def get_sijil_portal_page(request: Request) -> str:
 @router.get("/api/sijil/search")
 def get_sijil_search_endpoint(request: Request, q: str = "") -> Dict[str, Any]:
     """Unified operational search across all audit sources and plans."""
+    verify_api_auth(request)
     audit_log_access("/api/sijil/search", request, {"q": q})
     from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
     res = service.search_operations(q)
     return res
 
@@ -464,9 +479,10 @@ def get_sijil_search_endpoint(request: Request, q: str = "") -> Dict[str, Any]:
 @router.get("/api/sijil/operation/{identifier}")
 def get_sijil_operation_detail_endpoint(identifier: str, request: Request) -> Dict[str, Any]:
     """Retrieves full documentation and audit trail of a specific operation."""
+    verify_api_auth(request)
     audit_log_access(f"/api/sijil/operation/{identifier}", request)
     from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
     try:
         op = service.get_operation_detail(identifier)
         return {"status": "success", "operation": op}
@@ -479,13 +495,14 @@ def get_sijil_operation_pdf_endpoint(
     identifier: str, request: Request, include_conversation: bool = False
 ) -> FileResponse:
     """Generates and downloads the official A4 white-paper audit report in Arabic PDF."""
+    verify_api_auth(request)
     audit_log_access(
         f"/api/sijil/operation/{identifier}/pdf",
         request,
         {"include_conversation": include_conversation},
     )
-    from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
+    from sijil_audit_service import SijilAuditService, SijilPdfUnavailable
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
     try:
         pdf_path, _ = service.generate_operation_pdf_report(
             identifier, include_conversation=include_conversation
@@ -496,7 +513,9 @@ def get_sijil_operation_pdf_endpoint(
             media_type="application/pdf",
             filename=safe_filename,
         )
-    except Exception as exc:
+    except SijilPdfUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
@@ -508,11 +527,17 @@ def get_sijil_recent_operations_endpoint(
 ) -> Dict[str, Any]:
     """Returns recent audited operations ledger for quick browsing with authentication and pagination."""
     verify_api_auth(request)
+    if limit < 1 or offset < 0:
+        raise HTTPException(status_code=422, detail="حجم الصفحة أو موضع البداية غير صالح.")
     audit_log_access("/api/sijil/recent", request, {"limit": limit, "offset": offset})
-    from sijil_audit_service import SijilAuditService
-    service = SijilAuditService()
-    ops = service.get_recent_operations(limit=limit, offset=offset)
-    total_count = service.get_total_operations_count()
+    from sijil_audit_service import SijilAuditService, SijilBatchWindowUnavailable
+    service = SijilAuditService(operation_visible=lambda op: _visible_operation(request, op))
+    try:
+        all_ops = service.get_recent_operations(limit=10000)
+    except SijilBatchWindowUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    ops = all_ops[offset : offset + limit]
+    total_count = len(all_ops)
     return {
         "status": "success",
         "operations": ops,
@@ -528,66 +553,59 @@ def get_sijil_recent_operations_endpoint(
 @router.get("/api/agents/overview")
 def get_agents_overview_endpoint(request: Request) -> Dict[str, Any]:
     """Returns directory of all 8 agents with live status."""
+    verify_api_auth(request)
     audit_log_access("/api/agents/overview", request)
     from agent_events_service import get_events_service
     srv = get_events_service()
+    agents = srv.get_agents_overview(visible=lambda op: _visible_operation(request, op))
     return {
         "status": "success",
-        "agents": srv.get_agents_overview(),
+        "agents": agents,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+def _visible_operation(request, operation):
+    from api.common import require_operation_owner
+
+    try:
+        require_operation_owner(request, operation)
+        return True
+    except HTTPException:
+        return False
 
 
 @router.get("/api/agents/operations")
 def get_agents_operations_endpoint(request: Request, limit: int = 30, offset: int = 0, q: str = "", group: str = "all") -> Dict[str, Any]:
     """Return one page and the count for the same filters."""
+    verify_api_auth(request)
     audit_log_access("/api/agents/operations", request)
     from agent_events_service import get_events_service
     if limit < 1 or offset < 0:
         raise HTTPException(status_code=422, detail="حجم الصفحة أو موضع البداية غير صالح.")
-    operations, total = get_events_service().operations_page(limit, offset, q, group)
+    operations, total = get_events_service().operations_page(limit, offset, q, group, visible=lambda op: _visible_operation(request, op))
     return {"status": "success", "operations": operations, "total": total}
 
 
 @router.get("/api/agents/operations/{operation_id}")
 def get_agent_operation_endpoint(operation_id: str, request: Request) -> Dict[str, Any]:
     """Returns full operation details, timeline, and current execution state."""
+    verify_api_auth(request)
     audit_log_access(f"/api/agents/operations/{operation_id}", request)
     from agent_events_service import get_events_service
     srv = get_events_service()
     op = srv.get_operation(operation_id)
-    if not op:
-        from agent_events_service import AGENT_OPS_LOG_FILE
-        found_in_log = False
-        if AGENT_OPS_LOG_FILE.exists():
-            with open(AGENT_OPS_LOG_FILE, "r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if operation_id in line:
-                        found_in_log = True
-                        break
-        if not found_in_log and not operation_id.startswith(("del_", "run_")):
-            raise HTTPException(status_code=404, detail=f"العملية غير موجودة: {operation_id}")
+    from api.common import require_operation_owner
+    if op is None:
+        from sijil_audit_service import SijilAuditService
 
+        sijil = SijilAuditService(operation_visible=lambda candidate: _visible_operation(request, candidate))
         try:
-            from sijil_audit_service import SijilAuditService
-            sijil = SijilAuditService()
             audit_op = sijil.get_operation_detail(operation_id)
-            if not audit_op:
-                raise HTTPException(status_code=404, detail=f"العملية غير موجودة: {operation_id}")
-            return {"status": "success", "operation": audit_op, "source": "sijil_audit"}
-        except HTTPException:
-            raise
-        except Exception:
-            raise HTTPException(status_code=404, detail=f"العملية غير موجودة: {operation_id}")
-
-    if op and not op.get("pending_action"):
-        from seraj_session_manager import SerajSessionManager
-        mgr = SerajSessionManager.get_instance()
-        sessions = mgr.sessions
-        for s in sessions.values():
-            if getattr(s, "active_operation_id", None) == operation_id and getattr(s, "pending_action", None):
-                op["pending_action"] = s.pending_action
-                break
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(404, "العملية غير متاحة.") from exc
+        return {"status": "success", "operation": audit_op, "source": "sijil_audit"}
+    require_operation_owner(request, op)
 
     return {"status": "success", "operation": op, "source": "live_events"}
 
@@ -595,10 +613,13 @@ def get_agent_operation_endpoint(operation_id: str, request: Request) -> Dict[st
 @router.get("/api/agents/operations/{operation_id}/events")
 def get_agent_operation_events_endpoint(operation_id: str, request: Request, after: int = 0) -> Dict[str, Any]:
     """Returns events for an operation occurred after sequence `after` (for live polling)."""
+    verify_api_auth(request)
     from agent_events_service import get_events_service
     srv = get_events_service()
-    events = srv.get_operation_events(operation_id, after_seq=after)
     op = srv.get_operation(operation_id)
+    from api.common import require_operation_owner
+    require_operation_owner(request, op)
+    events = srv.get_operation_events(operation_id, after_seq=after) if op else []
     return {
         "status": "success",
         "operation_id": operation_id,
@@ -611,45 +632,33 @@ def get_agent_operation_events_endpoint(operation_id: str, request: Request, aft
 
 @router.get("/api/agent-traces/{operation_id}")
 def get_agent_traces_endpoint(operation_id: str, request: Request) -> Dict[str, Any]:
-    """
-    استرجاع خطة اعتماد العملية المحددة (alias متوافق مع Dashboard).
-    يستخدم في Dashboard لرسم Agent Timeline في real-time.
-    """
-    audit_log_access(f"/api/agent-traces/{operation_id}", request)
+    """Return traces only when an operation record establishes the access boundary."""
+    verify_api_auth(request)
+    from agent_events_service import get_events_service
+    from api.common import require_operation_owner
 
-    try:
-        from agent_events_service import get_events_service
-        srv = get_events_service()
-        events = srv.get_operation_events(operation_id)
-        op = srv.get_operation(operation_id)
-        return {
-            "operation_id": operation_id,
-            "events": events,
-            "total_events": len(events),
-            "operation_status": op.get("status", "unknown") if op else "unknown",
-        }
-    except Exception:
-        try:
-            from agents.agent_events_service import get_agent_events
-            events = get_agent_events(operation_id)
-            return {
-                "operation_id": operation_id,
-                "events": events,
-                "total_events": len(events),
-                "operation_status": "unknown",
-            }
-        except Exception as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"خطأ في استرجاع بيانات الخطة: {str(exc)}"
-            )
+    audit_log_access(f"/api/agent-traces/{operation_id}", request)
+    srv = get_events_service()
+    op = srv.get_operation(operation_id)
+    require_operation_owner(request, op)
+    events = srv.get_operation_events(operation_id) if op else []
+    return {
+        "operation_id": operation_id,
+        "events": events,
+        "total_events": len(events),
+        "operation_status": op.get("status", "unknown") if op else "unknown",
+    }
 
 
 @router.get("/api/agents/operations/{operation_id}/stream")
 async def stream_agent_operation_events(operation_id: str, request: Request):
     """Server-Sent Events (SSE) stream delivering real agent execution events."""
+    verify_api_auth(request)
     from agent_events_service import get_events_service
     srv = get_events_service()
+
+    from api.common import require_operation_owner
+    await asyncio.to_thread(require_operation_owner, request, srv.get_operation(operation_id))
 
     async def event_generator():
         last_seq = 0
@@ -658,15 +667,19 @@ async def stream_agent_operation_events(operation_id: str, request: Request):
             if await request.is_disconnected():
                 break
 
-            events = srv.get_operation_events(operation_id, after_seq=last_seq)
             op = srv.get_operation(operation_id)
+            try:
+                await asyncio.to_thread(require_operation_owner, request, op)
+            except HTTPException:
+                break
+            events = srv.get_operation_events(operation_id, after_seq=last_seq) if op else []
 
             for evt in events:
                 last_seq = max(last_seq, evt.get("sequence", 0))
                 data = json.dumps(evt, ensure_ascii=False)
                 yield f"event: agent_event\ndata: {data}\n\n"
 
-            if op and op.get("status") in ("completed", "failed", "cancelled") and not events:
+            if op and op.get("status") in ("completed", "failed", "cancelled", "inconclusive", "partial") and not events:
                 yield f"event: operation_ended\ndata: {json.dumps({'operation_id': operation_id, 'status': op.get('status')})}\n\n"
                 break
 
@@ -710,7 +723,7 @@ def _resolve_dry_run_report_file(identifier: Optional[str]) -> Optional[Path]:
     return None
 
 
-def _execute_approved_appraisals(rows, repo, header):
+def _execute_approved_appraisals(rows, repo, header, *, connection=None):
     created = []
     failures = []
     gateway = None
@@ -722,24 +735,58 @@ def _execute_approved_appraisals(rows, repo, header):
             failures.append(f"{row_label} — " + " ".join(message for _, message in issues))
             continue
         expected_employee = (row.get("resolved_ids") or {}).get("employee_match_id")
-        if expected_employee and expected_employee != employee["id"]:
+        if expected_employee != employee["id"]:
             failures.append(f"{row_label} — تغيّرت مطابقة الموظف منذ الفحص. أعد فحص الملف.")
             continue
 
         if gateway is None:
-            cfg = get_active_odoo_config()
+            cfg = connection if connection is not None else get_active_odoo_config()
             if (cfg["db"] != header.get("odoo_db") or
                     cfg["url"] != normalize_odoo_url(header.get("odoo_url") or "")):
                 raise ValueError("تغيّر اتصال Odoo منذ الفحص. أعد فحص الملف قبل الاعتماد.")
             gateway = OdooAppraisalWriteGateway(cfg["url"], cfg["db"], cfg["username"], cfg["api_key"])
         try:
-            created.append(create_excel_appraisal(fields, employee, score, gateway))
-        except Exception as exc:
-            logger.warning("Appraisal import failed at row %s: %s", row.get("excel_row_number"), type(exc).__name__)
-            failures.append(f"{row_label} — تعذّر إنشاء تقييم الأداء في Odoo. تحقق من صلاحية إنشاء التقييمات.")
-    return created, failures
+            item = create_excel_appraisal(fields, employee, score, gateway)
+        except ExecutionStopped as exc:
+            return created, failures, 0, exc
+        except xmlrpc.client.Fault:
+            failures.append(f"{row_label} — رفض Odoo إنشاء تقييم الأداء.")
+        except Exception:
+            return created, failures, 1, None
+        else:
+            if type(item.get("id")) is not int or item["id"] < 1:
+                return created, failures, 1, None
+            created.append(item)
+            if item["readback_verified"] is None:
+                return created, failures, 1, None
+            if item["readback_verified"] is False:
+                failures.append(f"{row_label} — أظهر التحقق اختلاف أثر التقييم عن المعاينة.")
+    return created, failures, 0, None
 
 
+def _approved_excel_odoo_link(scope, template_type: str) -> Optional[str]:
+    """Build navigation from the same server-owned origin that executed this approval."""
+    from urllib.parse import urlsplit
+
+    raw = scope.config.get("url")
+    if (template_type == "appraisal" or not isinstance(raw, str)
+            or not raw or any(c.isspace() or ord(c) < 32 for c in raw)):
+        return None
+    try:
+        origin = urlsplit(raw)
+        port = origin.port
+    except ValueError:
+        return None
+    if (origin.scheme not in {"http", "https"} or not origin.hostname
+            or not re.fullmatch(r"[a-zA-Z0-9.\-:\[\]]+", origin.netloc)
+            or origin.path not in {"", "/"} or "?" in raw or "#" in raw or port == 0):
+        return None
+
+    destination = "recruitment" if template_type == "recruitment" else "employees"
+    return f"{origin.scheme}://{origin.netloc}/odoo/{destination}"
+
+
+@execution_scope()
 def _execute_excel_approval(
     payload: AgentApprovalApiRequest,
     report_file: Path,
@@ -748,22 +795,42 @@ def _execute_excel_approval(
 ) -> Dict[str, Any]:
     import uuid
     op_id = payload.operation_id or f"op_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    operation = srv.get_operation(payload.operation_id) if payload.operation_id else None
+    from api.common import require_operation_owner
+    from seraj_session_manager import use_session_owner
+
+    require_operation_owner(request, operation)
+    if operation.get("operation_type") != "file_upload":
+        raise HTTPException(404, "عملية الاستيراد غير متاحة.")
+
     run_dir = report_file.parent
     try:
         report_data = json.loads(report_file.read_text(encoding="utf-8"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"تعذر قراءة ملف تقرير الفحص: {exc}")
 
+    try:
+        approval_schema.verify_excel_preview(report_data, payload.preview_hash)
+    except approval_schema.ApprovalReportMismatchError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+
     header = report_data.get("header", {})
     template_type = report_data.get("summary", {}).get("template_type") or header.get("template_type") or "legacy_employee"
     template_title = report_data.get("summary", {}).get("template_title") or header.get("template_title") or "الموارد البشرية"
-    operation = srv.get_operation(payload.operation_id) if payload.operation_id else None
-    if isinstance(operation, dict) and operation.get("status") == "cancelled":
+    if payload.modified_payload:
+        raise HTTPException(409, "تغيرت معاملات تقرير الفحص. أعد المعاينة والاعتماد.")
+    if isinstance(operation, dict) and (operation.get("execution_stop") or operation.get("status") == "cancelled"):
         raise HTTPException(status_code=409, detail="أُلغيت العملية. أعد فحص الملف قبل طلب الاعتماد.")
     bound_upload = header.get("upload_operation_id")
     target_company_id = header.get("target_company_id")
     scoped_repo = None
+    upload_scope = None
     if bound_upload:
+        from odoo_config_manager import resolve_odoo_connection
+
+        upload_scope = resolve_odoo_connection("default")
+        if header.get("odoo_connection_identity") != upload_scope.identity:
+            raise HTTPException(409, "تغيّر اتصال Odoo منذ الفحص. أعد فحص الملف قبل الاعتماد.")
         if bound_upload != payload.operation_id or header.get("upload_chat_id") != payload.chat_id:
             raise HTTPException(status_code=409, detail="تقرير الفحص لا يخص هذه العملية.")
         input_path = _get_upload_dir() / Path(header.get("upload_source_file", "")).name
@@ -771,21 +838,17 @@ def _execute_excel_approval(
             raise HTTPException(status_code=409, detail="ملف التقرير تغيّر. أعد فحص الملف قبل الاعتماد.")
         if target_company_id:
             try:
-                scoped_repo = CompanyScopedReadonlyRepository(target_company_id)
+                scoped_repo = CompanyScopedReadonlyRepository(target_company_id, **upload_scope.config)
                 scoped_repo.get_default_company()
             except Exception as exc:
                 raise HTTPException(status_code=400, detail="المنشأة المحددة في الفحص غير متاحة.") from exc
 
-    srv.emit_event(
-        operation_id=op_id,
-        agent="hares",
-        event_type="action_approved",
-        action="hitl_approval_verified",
-        reasoning="تحقق حارس من توقيع المشغّل ومطابقة البصمة المشفرة للصفوف المقبولة، وإصدار ترخيص التنفيذ.",
-        decision="منح رمز الصلاحية (Write Token) والإذن للكاتب ببدء الكتابة في Odoo.",
-        status="waiting_approval",
-        description_ar="حارس يتحقق من اعتماد المشغّل الصريح لنتائج الفحص ويأذن للكاتب بالتنفيذ في Odoo",
-    )
+    if not bound_upload:
+        raise HTTPException(409, "هذا التقرير لا يثبت اتصال المعاينة ونطاقها. أعد فحص الملف قبل الاعتماد.")
+    if template_type != "appraisal" and (type(target_company_id) is not int or target_company_id < 1):
+        raise HTTPException(409, "اختر المنشأة المستهدفة وأعد فحص الملف قبل الاعتماد.")
+    if report_file.with_name(".approval-execution").exists():
+        raise HTTPException(409, "سبق بدء تنفيذ هذا التقرير. راجع نتيجته قبل إنشاء تقرير جديد.")
 
     rows = report_data.get("rows", [])
     accepted_rows = [r for r in rows if r.get("final_status") == "accepted"]
@@ -804,24 +867,33 @@ def _execute_excel_approval(
             "operation": srv.get_operation(op_id),
         }
 
-    if not bound_upload:
-        source_name = (
-            report_data.get("header", {}).get("source_file_name", "")
-            or report_data.get("source_file_name", "")
-            or Path(report_data.get("input_path", "")).name
-        )
-        upload_dir = _get_upload_dir()
-        candidates = list(upload_dir.glob(f"*{source_name}*")) if source_name else []
-        if template_type == "appraisal":
-            input_path = next((path for path in candidates if path.is_file()
-                               and hashlib.sha256(path.read_bytes()).hexdigest() == header.get("source_hash")), None)
-            if input_path is None:
-                raise HTTPException(status_code=409, detail="تعذّر العثور على الملف المطابق للتقرير. أعد فحص الملف قبل الاعتماد.")
-        elif candidates:
-            input_path = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)[0]
-        else:
-            all_uploads = sorted(upload_dir.glob("*.xlsx"), key=lambda p: p.stat().st_mtime, reverse=True)
-            input_path = all_uploads[0] if all_uploads else None
+    if template_type not in ("appraisal", "legacy_employee") and any(
+        "approved_writes" not in row for row in accepted_rows
+    ):
+        raise HTTPException(409, "هذا التقرير لا يثبّت خطوات الكتابة. أعد الفحص قبل الاعتماد.")
+
+    from approval_plan_schema import write_approval_json
+    from execution_control import active_execution
+
+    with active_execution(op_id):
+        latest = srv.get_operation(op_id)
+        if isinstance(latest, dict) and (latest.get("execution_stop") or latest.get("status") == "cancelled"):
+            raise HTTPException(409, "أُلغيت العملية. أعد فحص الملف قبل الاعتماد.")
+        try:
+            claim = approval_schema.claim_report_execution(report_file)
+        except approval_schema.ApprovalAlreadyConsumedError as exc:
+            raise HTTPException(409, "سبق بدء تنفيذ هذا التقرير. راجع نتيجته قبل إنشاء تقرير جديد.") from exc
+
+    srv.emit_event(
+        operation_id=op_id,
+        agent="hares",
+        event_type="action_approved",
+        action="hitl_approval_verified",
+        reasoning="تحقق حارس من توقيع المشغّل ومطابقة البصمة المشفرة للصفوف المقبولة، وإصدار ترخيص التنفيذ.",
+        decision="منح رمز الصلاحية (Write Token) والإذن للكاتب ببدء الكتابة في Odoo.",
+        status="waiting_approval",
+        description_ar="حارس يتحقق من اعتماد المشغّل الصريح لنتائج الفحص ويأذن للكاتب بالتنفيذ في Odoo",
+    )
 
     approved_by = payload.approved_by or "مشغّل النظام"
     approval_file = run_dir / "approval.json"
@@ -830,11 +902,11 @@ def _execute_excel_approval(
         "source_hash": report_data.get("header", {}).get("source_hash", "offline"),
         "source_file_name": input_path.name if input_path else "input.xlsx",
         "approved_by": approved_by,
+        "report_hash": approval_schema.approval_report_hash(report_data),
         **approval_schema.new_approval_timestamps(),
         "approved_row_hashes": [r["row_hash"] for r in accepted_rows if "row_hash" in r],
     }
-    with open(approval_file, "w", encoding="utf-8") as f:
-        json.dump(approval_payload, f, ensure_ascii=False, indent=2)
+    write_approval_json(approval_file, approval_payload)
 
     srv.emit_event(
         operation_id=op_id,
@@ -849,35 +921,38 @@ def _execute_excel_approval(
         description_ar=f"كاتب يبدأ تنفيذ اعتماد {len(accepted_rows)} سجلاً في Odoo ({template_title})...",
     )
 
+    from dataclasses import replace
+    from odoo_config_manager import use_odoo_scope
+
+    binding = ExitStack()
+    binding.enter_context(use_session_owner(operation["session_owner"]))
+    binding.enter_context(use_odoo_scope(replace(upload_scope, company_id=target_company_id)))
+    created_count = 0
+    created_items = []
     try:
         repo_cls = _get_readonly_repo_cls()
-        repo = scoped_repo or repo_cls()
+        repo = scoped_repo or (repo_cls(**upload_scope.config) if upload_scope else repo_cls())
         if template_type != "appraisal":
-            cfg = get_active_odoo_config()
+            cfg = upload_scope.config if upload_scope else get_active_odoo_config()
             gw = _get_write_gateway_cls()(cfg["url"], cfg["db"], cfg["username"], cfg["api_key"])
 
-        created_count = 0
         failed_count = 0
-        created_items = []
         failed_rows = []
+        write_issues = []
         sheets_execution_summary: Dict[str, Any] = {}
-
-        is_master_multi_sheet = (
-            template_type == "master"
-            or bool(report_data.get("summary", {}).get("sheets_processed"))
-        )
+        uncertain_count = 0
+        reused_count = 0
 
         if template_type == "appraisal":
-            created_items, failed_rows = _execute_approved_appraisals(accepted_rows, repo, header)
-            created_count = len(created_items)
+            created_items, failed_rows, uncertain_count, stopped = _execute_approved_appraisals(
+                accepted_rows, repo, header, connection=upload_scope.config,
+            )
+            created_count = sum(item.get("readback_verified") is True for item in created_items)
             failed_count = len(failed_rows)
-        elif is_master_multi_sheet:
-            target_company_id = 1
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                pass
-            master_res = writer.execute_master_onboarding_sheets(
+            if stopped:
+                raise stopped
+        elif template_type != "legacy_employee":
+            result = writer.execute_master_onboarding_sheets(
                 input_path=input_path,
                 accepted_rows=accepted_rows,
                 repository=repo,
@@ -886,229 +961,19 @@ def _execute_excel_approval(
                 event_emitter=srv,
                 operation_id=op_id,
             )
-            created_count = master_res.get("created_count", 0)
-            failed_count = master_res.get("failed_count", 0)
-            created_items = master_res.get("created_items", [])
-            sheets_execution_summary = master_res.get("sheets_execution_summary", {})
-        elif template_type == "recruitment":
-            available_jobs = {}
-            try:
-                for j in repo.get_jobs():
-                    name_clean = (j.get("name") or "").strip()
-                    if name_clean:
-                        available_jobs[name_clean.lower()] = j.get("id")
-            except Exception:
-                pass
-
-            available_stages = {}
-            try:
-                if hasattr(repo, "_models") and repo._models:
-                    st_recs = repo._models.execute_kw(
-                        repo.db, repo.uid, repo.api_key,
-                        "hr.recruitment.stage", "search_read",
-                        [[]],
-                        {"fields": ["id", "name", "sequence"]}
-                    )
-                    for s in st_recs:
-                        name_clean = (s.get("name") or "").strip()
-                        if name_clean:
-                            available_stages[name_clean.lower()] = s.get("id")
-            except Exception:
-                pass
-
-            STAGE_ALIASES = {
-                "معتمد ومباشر": available_stages.get("contract signed", 6),
-                "عقد موقع": available_stages.get("contract signed", 6),
-                "عرض عمل مرسل": available_stages.get("contract proposal", 5),
-                "عرض عمل": available_stages.get("contract proposal", 5),
-                "مقابلة مجدولة": available_stages.get("first interview", 3),
-                "مقابلة أولى": available_stages.get("first interview", 3),
-                "مقابلة ثانية": available_stages.get("second interview", 4),
-                "مقبول مبدئياً": available_stages.get("qualification", 2),
-                "تأهيل": available_stages.get("qualification", 2),
-                "جديد": available_stages.get("new", 1),
-            }
-            default_stage_id = available_stages.get("new") or available_stages.get("qualification") or 1
-
-            SEMANTIC_JOB_MAP = {
-                "أخصائي تسويق": "marketing and community manager",
-                "مطوّر برمجيات": "full stack developer",
-            }
-
-            target_company_id = 1
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                pass
-
-            for r in accepted_rows:
-                flds = r.get("fields", {})
-                cand_name = r.get("display_name") or flds.get("name", {}).get("value") or "مرشح جديد"
-                job_title = (flds.get("job", {}).get("value") or "").strip()
-                email = flds.get("email", {}).get("value") or ""
-                mobile = flds.get("mobile", {}).get("value") or ""
-                raw_status = (flds.get("status", {}).get("value") or "").strip()
-                salary = 0.0
-                try:
-                    salary = float(flds.get("expected_salary", {}).get("value") or 0)
-                except Exception:
-                    pass
-
-                job_id = None
-                resolved = r.get("resolved_ids", {})
-                if resolved.get("job_id"):
-                    job_id = resolved["job_id"]
-                elif job_title:
-                    if job_title.lower() in available_jobs:
-                        job_id = available_jobs[job_title.lower()]
-                    elif job_title in SEMANTIC_JOB_MAP and SEMANTIC_JOB_MAP[job_title] in available_jobs:
-                        job_id = available_jobs[SEMANTIC_JOB_MAP[job_title]]
-                    else:
-                        try:
-                            new_job_id = gw.create_record("hr.job", {
-                                "name": job_title,
-                                "expected_employees": 5,
-                            })
-                            available_jobs[job_title.lower()] = new_job_id
-                            job_id = new_job_id
-                        except Exception:
-                            pass
-
-                dept_id = resolved.get("department_id")
-                stage_id = STAGE_ALIASES.get(raw_status, default_stage_id)
-
-                vals = {
-                    "partner_name": cand_name,
-                    "company_id": target_company_id,
-                }
-                if email:
-                    vals["email_from"] = email
-                if mobile:
-                    vals["partner_phone"] = mobile
-                if salary > 0:
-                    vals["salary_expected"] = salary
-                if job_id:
-                    vals["job_id"] = job_id
-                if dept_id:
-                    vals["department_id"] = dept_id
-                if stage_id:
-                    vals["stage_id"] = stage_id
-
-                try:
-                    new_id = gw.create_record("hr.applicant", vals)
-                    created_count += 1
-                    created_items.append({"name": cand_name, "id": new_id, "job": job_title})
-                except Exception:
-                    failed_count += 1
-        elif template_type in ("employee", "employees"):
-            available_companies = {}
-            try:
-                for c in repo.get_companies():
-                    if c.get("name"):
-                        available_companies[c["name"].strip().lower()] = c.get("id")
-            except Exception:
-                pass
-            available_departments = {}
-            try:
-                for d in repo.get_departments():
-                    if d.get("name"):
-                        available_departments[d["name"].strip().lower()] = d.get("id")
-            except Exception:
-                pass
-            available_jobs = {}
-            try:
-                for j in repo.get_jobs():
-                    if j.get("name"):
-                        available_jobs[j["name"].strip().lower()] = j.get("id")
-            except Exception:
-                pass
-
-            target_company_id = 1
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                pass
-
-            for r in accepted_rows:
-                flds = r.get("fields", {})
-                cand_name = r.get("display_name") or flds.get("name", {}).get("value") or "موظف جديد"
-                job_title = (flds.get("job_title", {}).get("value") or flds.get("job", {}).get("value") or "").strip()
-                email = flds.get("work_email", {}).get("value") or flds.get("email", {}).get("value") or ""
-                mobile = flds.get("mobile_phone", {}).get("value") or flds.get("phone", {}).get("value") or ""
-                iqama = flds.get("iqama", {}).get("value") or flds.get("id_number", {}).get("value") or ""
-                comp_name = (flds.get("company", {}).get("value") or "").strip()
-                dept_name = (flds.get("department", {}).get("value") or "").strip()
-
-                resolved = r.get("resolved_ids", {})
-                # Resolve company
-                c_id = resolved.get("company_id")
-                if not c_id and comp_name:
-                    if comp_name.lower() in available_companies:
-                        c_id = available_companies[comp_name.lower()]
-                    else:
-                        try:
-                            c_id = gw.create_record("res.company", {"name": comp_name})
-                            available_companies[comp_name.lower()] = c_id
-                        except Exception:
-                            c_id = target_company_id
-                c_id = c_id or target_company_id
-
-                # Resolve department
-                d_id = resolved.get("department_id")
-                if not d_id and dept_name:
-                    if dept_name.lower() in available_departments:
-                        d_id = available_departments[dept_name.lower()]
-                    else:
-                        try:
-                            d_id = gw.create_record("hr.department", {"name": dept_name, "company_id": c_id})
-                            available_departments[dept_name.lower()] = d_id
-                        except Exception:
-                            pass
-
-                # Resolve job
-                j_id = resolved.get("job_id")
-                if not j_id and job_title:
-                    if job_title.lower() in available_jobs:
-                        j_id = available_jobs[job_title.lower()]
-                    else:
-                        try:
-                            j_id = gw.create_record("hr.job", {"name": job_title, "company_id": c_id})
-                            available_jobs[job_title.lower()] = j_id
-                        except Exception:
-                            pass
-
-                vals = {
-                    "name": cand_name,
-                    "company_id": c_id,
-                }
-                if email:
-                    vals["work_email"] = email
-                if mobile:
-                    vals["mobile_phone"] = mobile
-                if job_title:
-                    vals["job_title"] = job_title
-                if iqama:
-                    vals["identification_id"] = iqama
-                if j_id:
-                    vals["job_id"] = j_id
-                if d_id:
-                    vals["department_id"] = d_id
-
-                try:
-                    new_id = gw.create_employee(vals)
-                    created_count += 1
-                    created_items.append({"name": cand_name, "id": new_id, "job": job_title})
-                except Exception as create_exc:
-                    logger.warning(f"Failed to create employee {cand_name}: {create_exc}")
-                    failed_count += 1
+            created_count = result["created_count"]
+            failed_count = result["failed_count"]
+            created_items = result["created_items"]
+            failed_rows = result["failed_rows"]
+            write_issues = result["write_issues"]
+            sheets_execution_summary = result["sheets_execution_summary"]
+            uncertain_count = result["uncertain_count"]
+            reused_count = result["reused_count"]
+            if result.get("stopped"):
+                raise result["stopped"]
         elif input_path and input_path.exists():
             out_dir = Path("output") / f"writer_auto_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
             out_dir.mkdir(parents=True, exist_ok=True)
-            target_company_id = 1
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                pass
             writer_res = writer.run_writer(
                 str(input_path),
                 str(report_file),
@@ -1118,15 +983,42 @@ def _execute_excel_approval(
                 gw,
                 company_id=target_company_id,
                 max_rows=max(50, len(accepted_rows)),
+                _claimed_report=claim,
             )
             status_counts = writer_res.get("footer", {}).get("status_counts", {})
-            created_count = status_counts.get("created", 0)
-            failed_count = status_counts.get("failed", 0)
+            rows = writer_res.get("rows", [])
+            acknowledged = [row for row in rows if row.get("status") == writer.STATUS_CREATED]
+            created_count = sum(row.get("verified") is True for row in acknowledged)
+            failed_count = status_counts.get("failed", 0) + sum(row.get("verified") is False for row in acknowledged)
+            uncertain_count = status_counts.get("outcome_uncertain", 0) + sum(
+                row.get("verified") is None for row in acknowledged
+            )
+            created_items = [
+                {"model": "hr.employee", "id": row["odoo_employee_id"], "name": row.get("attempted_name"),
+                 "readback_verified": row.get("verified")}
+                for row in acknowledged
+            ]
         else:
             created_count = 0
             failed_count = len(accepted_rows)
 
-        if created_count == 0:
+        check_execution()
+        confirmed_write_count = sum(item.get("readback_verified") is True for item in created_items)
+        if uncertain_count:
+            message = "بقي أثر بعض طلبات الكتابة غير محسوم أو تعذّر التحقق منه. راجع سجل العملية دون إعادة التنفيذ."
+            srv.emit_event(operation_id=op_id, agent="katib", event_type="write_inconclusive",
+                           status="inconclusive", description_ar=message,
+                           metadata={"created_count": created_count, "uncertain_count": uncertain_count,
+                                     "failed_count": failed_count, "items": created_items,
+                                     "confirmed_write_count": confirmed_write_count,
+                                     "write_issues": write_issues})
+            return {"status": "inconclusive", "execution_status": "inconclusive", "mode": "excel_import",
+                    "operation_id": op_id, "created_count": created_count, "failed_count": failed_count,
+                    "uncertain_count": uncertain_count, "created_items": created_items, "write_issues": write_issues,
+                    "confirmed_write_count": confirmed_write_count,
+                    "sheets_execution_summary": sheets_execution_summary,
+                    "response": message, "operation": srv.get_operation(op_id)}
+        if not confirmed_write_count and created_count == 0 and (failed_count or not reused_count):
             err_msg = "\n".join(failed_rows[:3]) if failed_rows else (
                 f"تعذّر تنفيذ {failed_count or len(accepted_rows)} سجل في Odoo. راجع تفاصيل العملية."
             )
@@ -1136,7 +1028,7 @@ def _execute_excel_approval(
                 event_type="write_failed",
                 status="failed",
                 description_ar=err_msg,
-                metadata={"created_count": 0, "failed_count": failed_count, "items": []},
+                metadata={"created_count": 0, "failed_count": failed_count, "items": [], "write_issues": write_issues},
             )
             srv.update_operation_status(op_id, "failed")
             return {
@@ -1145,20 +1037,22 @@ def _execute_excel_approval(
                 "operation_id": op_id,
                 "created_count": 0,
                 "failed_count": failed_count,
+                "write_issues": write_issues,
                 "response": err_msg,
                 "operation": srv.get_operation(op_id),
             }
 
+        execution_status = "partial" if failed_count else "completed"
         srv.emit_event(
             operation_id=op_id,
             agent="katib",
             event_type="write_completed",
             action="odoo_bulk_insert_complete",
-            reasoning=f"تم استيفاء رمز تفويض الكتابة ومطابقة الحقول وقيد {created_count} سجلاً في Odoo بنجاح تام.",
-            decision="تأكيد اكتمال الترحيل ونقل ملف المعاملة لوكيل «سجل» لإصدار البصمة الجنائية.",
-            status="completed",
-            description_ar=f"أنجز كاتب تنفيذ {created_count} سجلاً في Odoo بنجاح (فشل: {failed_count}).",
-            metadata={"created_count": created_count, "failed_count": failed_count, "items": created_items},
+            decision="إحالة نتيجة الاستيراد إلى سجل للتوثيق.",
+            status=execution_status,
+            description_ar=f"اكتمل تنفيذ {created_count} صف. تعذّر إكمال {failed_count} صف.",
+            metadata={"created_count": created_count, "failed_count": failed_count, "items": created_items,
+                      "confirmed_write_count": confirmed_write_count, "write_issues": write_issues},
         )
         srv.emit_event(
             operation_id=op_id,
@@ -1169,12 +1063,16 @@ def _execute_excel_approval(
             action="cryptographic_audit_seal",
             reasoning="توثيق البصمة الجنائية المشفرة (SHA-256) وسند الاعتماد غير القابل للتراجع في دفتر التدقيق.",
             decision="إصدار ختم التوثيق النهائي وإغلاق العملية كـ مكتملة ومحمية من التلاعب.",
-            status="completed",
-            description_ar="سجل يوثق إنجاز العملية وتوليد سند الاعتماد والحفظ النهائي.",
+            status=execution_status,
+            description_ar="سجل يوثق نتيجة التنفيذ وتوليد سند الاعتماد.",
         )
-        srv.update_operation_status(op_id, "completed")
+        srv.update_operation_status(op_id, execution_status)
 
-        if template_type == "appraisal":
+        if created_count == 0 and confirmed_write_count:
+            succ_msg = "تأكد تنفيذ خطوات تابعة، وتعذّر إكمال الصفوف. راجع سجل العملية."
+        elif created_count == 0 and reused_count:
+            succ_msg = "طابقت المعاينة المنشأة المعتمدة. لم يلزم إنشاء سجل جديد."
+        elif template_type == "appraisal":
             succ_msg = f"تم إنشاء {created_count} من تقييمات الأداء في Odoo."
             if failed_count:
                 succ_msg += f" تعذّر إنشاء {failed_count}.\n" + "\n".join(failed_rows[:3])
@@ -1192,33 +1090,79 @@ def _execute_excel_approval(
         else:
             succ_msg = f"تم اعتماد وتنفيذ {created_count} سجلاً بنجاح في Odoo عبر الوكيل «كاتب»."
         return {
-            "status": "success",
+            "status": "success" if execution_status == "completed" else execution_status,
+            "execution_status": execution_status,
             "mode": "excel_import",
             "operation_id": op_id,
             "created_count": created_count,
             "failed_count": failed_count,
             "template_type": template_type,
+            "odoo_link": _approved_excel_odoo_link(upload_scope, template_type)
+            if execution_status == "completed" else None,
+            "created_items": created_items,
+            "confirmed_write_count": confirmed_write_count,
+            "write_issues": write_issues,
             "sheets_execution_summary": sheets_execution_summary,
             "response": succ_msg,
             "operation": srv.get_operation(op_id),
         }
+    except approval_schema.ApprovalAlreadyConsumedError as exc:
+        raise HTTPException(409, "سبق بدء تنفيذ هذا التقرير. راجع نتيجته قبل إنشاء تقرير جديد.") from exc
+    except ExecutionStopped as stopped:
+        srv.stop_execution(op_id, stopped)
+        return {"status": stopped.status, "execution_status": stopped.status, "operation_id": op_id,
+                "created_count": created_count, "created_items": created_items,
+                "response": str(stopped), "operation": srv.get_operation(op_id)}
+    except writer.WriterAbort:
+        message = "تغيّر نطاق المعاينة أو أحد مراجعها. أعد الفحص قبل الاعتماد."
+        srv.update_operation_status(op_id, "failed")
+        raise HTTPException(409, message)
     except Exception as exc:
+        control = current_execution()
+        status = "inconclusive" if control is not None and control.write_dispatched else "failed"
         srv.emit_event(
             operation_id=op_id,
             agent="katib",
             event_type="write_error",
-            status="failed",
-            description_ar=f"واجه كاتب خطأ أثناء الكتابة في Odoo: {exc}",
-            error=str(exc),
+            status=status,
+            description_ar="تعذر استكمال الكتابة أو التحقق في Odoo.",
+            error=type(exc).__name__,
         )
-        srv.update_operation_status(op_id, "failed")
+        srv.update_operation_status(op_id, status)
         return {
-            "status": "error",
+            "status": status,
+            "execution_status": status,
             "mode": "excel_import",
             "operation_id": op_id,
-            "response": f"تعذر استكمال الكتابة في Odoo: {exc}",
+            "response": "تعذّر إتمام استيراد الملف. راجع النتيجة قبل إعادة المعاينة.",
             "operation": srv.get_operation(op_id),
         }
+    finally:
+        binding.close()
+
+
+@contextmanager
+def _owned_conversation(request, chat_id, operation_id, events):
+    from api.common import browser_session_owner, require_operation_owner, verified_odoo_scope
+    from odoo_config_manager import use_odoo_scope
+    from seraj_session_manager import SerajSessionManager, use_session_owner
+
+    with use_session_owner(browser_session_owner(request)):
+        manager = SerajSessionManager.get_instance()
+        session = manager.find_session(chat_id, check_target=False)
+        if session is None:
+            raise HTTPException(404, "الجلسة غير متاحة.")
+        scope = verified_odoo_scope(session.connection_id, session.company_id)
+        with use_odoo_scope(scope), session.turn_lock:
+            if manager.find_session(chat_id) is not session:
+                raise HTTPException(404, "الجلسة غير متاحة.")
+            operation = events.get_operation(operation_id) if operation_id else None
+            if operation:
+                require_operation_owner(request, operation)
+                if (operation.get("chat_id") != chat_id or
+                        operation.get("session_target") != session.target_identity):
+                    raise HTTPException(404, "العملية غير متاحة.")
+            yield session
 
 
 @router.post("/api/agents/approve")
@@ -1235,10 +1179,13 @@ def post_agent_approve_endpoint(payload: AgentApprovalApiRequest, request: Reque
     # 1. First, check if this is an Excel Dry-Run Batch Operation
     report_file = None
     if payload.report_folder:
-        direct = Path("output") / Path(payload.report_folder).name / "dry_run_report.json"
-        if direct.exists():
-            report_file = direct
-    if not report_file and payload.operation_id:
+        from api.common import _safe_operation_id
+
+        direct = Path("output") / _safe_operation_id(payload.report_folder) / "dry_run_report.json"
+        if not direct.is_file():
+            raise HTTPException(404, "تقرير المعاينة المحدد غير متاح.")
+        report_file = direct
+    elif payload.operation_id:
         report_file = _resolve_dry_run_report_file(payload.operation_id)
 
     if not report_file and payload.chat_id and payload.chat_id.startswith("web_upload_"):
@@ -1248,60 +1195,58 @@ def post_agent_approve_endpoint(payload: AgentApprovalApiRequest, request: Reque
         return _execute_excel_approval(payload, report_file, srv, request)
 
     # 2. Otherwise, treat as conversational chat approval (e.g. employee single edit/delete plan)
-    session = SerajSessionManager.get_instance().get_session(payload.chat_id)
-    plan = session.pending_action if session else None
-    if not plan or (payload.plan_id and payload.plan_id != plan.get("plan_id")):
-        raise HTTPException(409, "لا توجد خطة مطابقة بانتظار اعتمادك. افتح آخر مراجعة للطلب.")
-    if payload.modified_payload:
-        action_type = plan.get("action_type")
-        original = dict(plan.get("values") or {})
-        editable = {"name"}
-        if plan.get("model", "hr.employee") == "hr.employee":
-            editable.update({"department_id", "job_title", "work_email", "work_phone", "gender",
-                             "marital", "work_permit_no", "birthday", "notes"})
-        if action_type == "update" and plan.get("field"):
-            editable.add(plan["field"])
-        if action_type not in {"create", "update"} or not set(payload.modified_payload) <= editable:
-            raise HTTPException(422, "تتضمن المراجعة حقولاً خارج نطاق الخطة.")
-        values = original.copy()
-        for key, raw in payload.modified_payload.items():
-            if not isinstance(raw, (str, float, int)) or isinstance(raw, bool):
-                raise HTTPException(422, "قيمة الحقل غير صالحة.")
-            value = raw.strip() if isinstance(raw, str) else raw
-            if key == "department_id" and value:
-                if not str(value).isdecimal() or int(value) < 1:
-                    raise HTTPException(422, "اختر قسماً من قائمة المنشأة.")
-                value = int(value)
-            if key == "name" and not value:
-                raise HTTPException(422, "أدخل الاسم قبل الاعتماد.")
-            if value == "" and action_type == "create":
-                values.pop(key, None)
-            else:
-                values[key] = value
-        if action_type == "create" and plan.get("company_id"):
-            values.setdefault("company_id", plan["company_id"])
-        plan["values"] = values
-        if "name" in values and action_type == "create":
-            plan["name"] = values["name"]
-        if action_type == "update" and plan.get("field") in values:
-            plan["new_value"] = values[plan["field"]]
+    with _owned_conversation(request, payload.chat_id, payload.operation_id, srv) as session, ExitStack() as stack:
+        plan = session.pending_action if session else None
+        if not plan or (payload.plan_id and payload.plan_id != plan.get("plan_id")) or (
+            not payload.plan_id and plan.get("source_operation_id")
+            and payload.operation_id != plan["source_operation_id"]
+        ):
+            raise HTTPException(409, "لا توجد خطة مطابقة بانتظار اعتمادك. افتح آخر مراجعة للطلب.")
+        from execution_control import ExecutionStopped, active_execution, execution_scope
 
-    seraj = SerajLLMService()
-    reply = seraj.chat_turn(
-        user_query="تأكيد",
-        chat_id=payload.chat_id,
-        operation_id=payload.operation_id,
-    )
+        existing = srv.get_operation(payload.operation_id) if payload.operation_id else None
+        if existing and existing.get("execution_stop"):
+            raise HTTPException(409, "توقف التنفيذ المرتبط بهذه العملية. أعد المعاينة أولًا.")
+        with active_execution(payload.operation_id) as previous:
+            if previous is not None:
+                raise HTTPException(409, "المعاينة قيد الإنهاء. أعد محاولة الاعتماد بعد اكتمالها.")
+            control = stack.enter_context(execution_scope(payload.operation_id))
 
-    op = srv.get_operation(payload.operation_id) if payload.operation_id else None
+        if payload.modified_payload:
+            raise HTTPException(409, "تغيّرت معاملات الخطة. أنشئ معاينة جديدة ثم اعتمدها.")
 
-    return {
-        "status": "success",
-        "operation_id": payload.operation_id,
-        "response": reply,
-        "operation": op,
-        "pending_action": session.pending_action if session else None,
-    }
+        seraj = SerajLLMService()
+        try:
+            reply = seraj.chat_turn(
+                user_query="تأكيد",
+                chat_id=payload.chat_id,
+                operation_id=payload.operation_id,
+                connection_id=session.connection_id,
+                company_id=session.company_id,
+            )
+            control.finish()
+        except ExecutionStopped as stopped:
+            if payload.operation_id:
+                srv.stop_execution(payload.operation_id, stopped)
+            return {"status": stopped.status, "operation_id": payload.operation_id,
+                    "response": str(stopped), "operation": srv.get_operation(payload.operation_id) if payload.operation_id else None}
+
+        op = srv.get_operation(payload.operation_id) if payload.operation_id else None
+        status = getattr(seraj, "last_approval_execution_status", None)
+        if status not in {"completed", "failed", "cancelled", "inconclusive"}:
+            status = "failed"
+        if op and not op.get("execution_stop") and op.get("status") != status:
+            srv.update_operation_status(payload.operation_id, status)
+            op = srv.get_operation(payload.operation_id)
+
+        return {
+            "status": "success" if status == "completed" else status,
+            "execution_status": status,
+            "operation_id": payload.operation_id,
+            "response": reply,
+            "operation": op,
+            "pending_action": session.pending_action if session else None,
+        }
 
 
 @router.post("/api/agents/cancel")
@@ -1316,52 +1261,68 @@ def post_agent_cancel_endpoint(payload: AgentCancelApiRequest, request: Request)
     srv = get_events_service()
     op = srv.get_operation(payload.operation_id) if payload.operation_id else None
     if op and op.get("operation_type") == "file_upload":
+        from execution_control import active_execution
+
         if op.get("chat_id") and op["chat_id"] != payload.chat_id:
             raise HTTPException(status_code=409, detail="هذه العملية تتبع جلسة أخرى.")
-        if op.get("status") in {"executing_write", "verifying_result"} or any(
-            event.get("event_type") == "write_completed" for event in op.get("events", [])
-        ):
-            raise HTTPException(status_code=409, detail="بدأ تنفيذ الاستيراد في Odoo. راجع سجل العملية.")
-        if op.get("status") != "cancelled":
-            srv.emit_event(
-                operation_id=payload.operation_id,
-                agent="seraj",
-                event_type="operation_cancelled",
-                status="cancelled",
-                description_ar="أُلغي استيراد الملف بناءً على طلبك.",
-            )
-            srv.update_operation_status(payload.operation_id, "cancelled")
-        return {"status": "success", "operation_id": payload.operation_id,
+        report_file = _resolve_dry_run_report_file(payload.operation_id)
+        with active_execution(payload.operation_id):
+            latest = srv.get_operation(payload.operation_id)
+            if latest.get("status") != "cancelled":
+                if latest.get("status") in {"executing_write", "verifying_result", "partial", "inconclusive"} or any(
+                    event.get("event_type") == "write_completed" for event in latest.get("events", [])
+                ):
+                    raise HTTPException(409, "بدأ تنفيذ الاستيراد في Odoo. راجع سجل العملية.")
+                if report_file:
+                    try:
+                        approval_schema.claim_report_execution(report_file)
+                    except approval_schema.ApprovalAlreadyConsumedError as exc:
+                        raise HTTPException(409, "سبق بدء تنفيذ التقرير. راجع سجل العملية.") from exc
+                srv.stop_execution(payload.operation_id, ExecutionStopped("cancelled", "cancelled", False))
+        return {"status": "success", "execution_status": "cancelled", "operation_id": payload.operation_id,
                 "response": "أُلغيت العملية.", "operation": srv.get_operation(payload.operation_id)}
 
-    if payload.operation_id:
-        srv.update_operation_status(payload.operation_id, "cancelled")
+    if op and op.get("operation_type") == "conversation":
+        from api.common import require_operation_owner
+        from api.routers.chat import stop_conversation_execution
 
-    seraj = SerajLLMService()
-    reply = seraj.chat_turn(
-        user_query="إلغاء",
-        chat_id=payload.chat_id,
-        operation_id=payload.operation_id,
-    )
+        require_operation_owner(request, op)
+        if op.get("chat_id") != payload.chat_id:
+            raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+        stopped = stop_conversation_execution(srv, op)
+        return {**stopped, "response": stopped.get("message", "توقف تنفيذ العملية."), "pending_action": None}
 
-    if payload.operation_id:
-        srv.update_operation_status(payload.operation_id, "cancelled")
+    with _owned_conversation(request, payload.chat_id, payload.operation_id, srv) as session:
+        if payload.operation_id:
+            srv.update_operation_status(payload.operation_id, "cancelled")
 
-    session = SerajSessionManager.get_instance().get_session(payload.chat_id)
-    op = srv.get_operation(payload.operation_id) if payload.operation_id else None
+        seraj = SerajLLMService()
+        reply = seraj.chat_turn(
+            user_query="إلغاء",
+            chat_id=payload.chat_id,
+            operation_id=payload.operation_id,
+            connection_id=session.connection_id,
+            company_id=session.company_id,
+        )
 
-    return {
-        "status": "success",
-        "operation_id": payload.operation_id,
-        "response": reply,
-        "operation": op,
-        "pending_action": session.pending_action if session else None,
-    }
+        if payload.operation_id:
+            srv.update_operation_status(payload.operation_id, "cancelled")
+
+        op = srv.get_operation(payload.operation_id) if payload.operation_id else None
+
+        return {
+            "status": "success",
+            "operation_id": payload.operation_id,
+            "response": reply,
+            "operation": op,
+            "pending_action": session.pending_action if session else None,
+        }
 
 
 @router.post("/api/agents/upload")
 async def upload_agent_file_endpoint(
     request: Request,
+    response: Response,
     file: UploadFile = File(...),
     chat_id: str = Form("web_default"),
     operation_id: Optional[str] = Form(None),
@@ -1370,37 +1331,54 @@ async def upload_agent_file_endpoint(
     """Uploads file in agent cockpit, creating staging operation and parsing."""
     verify_api_auth(request)
     audit_log_access("/api/agents/upload", request)
-    content = await file.read()
+    from agent_events_service import get_events_service
+    from api.common import _safe_operation_id
+
+    srv = get_events_service()
+    if operation_id:
+        _safe_operation_id(operation_id)
+        if srv.get_operation(operation_id):
+            raise HTTPException(409, "يجب استخدام معرّف جديد لعملية الاستيراد.")
+
+    content = await read_excel_upload(file)
     size = len(content)
-    if size > 10 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="حجم الملف يتجاوز الحد الأقصى المسموح به (10 ميجابايت).")
 
     fn = Path(file.filename or "upload.xlsx").name
     if not fn.lower().endswith(".xlsx") or not content.startswith(b"PK"):
         raise HTTPException(status_code=400, detail="اختر ملف Excel صالحًا بصيغة .xlsx.")
 
+    from dataclasses import replace
+    from api.common import browser_session_owner
+    from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+    from seraj_session_manager import use_session_owner
+
+    scope = resolve_odoo_connection("default")
     repository = None
     if company_id is not None:
         try:
-            repository = CompanyScopedReadonlyRepository(company_id)
+            repository = CompanyScopedReadonlyRepository(company_id, **scope.config)
             repository.get_default_company()
         except Exception as exc:
             logger.warning("Could not verify upload company %s", company_id)
             raise HTTPException(status_code=400, detail="تعذّر التحقق من المنشأة المختارة في Odoo.") from exc
+    elif all(scope.config.get(key) for key in ("url", "db", "username", "api_key")):
+        repository = _get_readonly_repo_cls()(**scope.config)
 
+    scope = replace(scope, company_id=company_id)
+    owner = browser_session_owner(request, response)
     safe_filename = f"{uuid.uuid4().hex}_{fn}"
     saved_path = _get_upload_dir() / safe_filename
     with open(saved_path, "wb") as f:
         f.write(content)
 
-    from agent_events_service import get_events_service
-    srv = get_events_service()
-    op_id = operation_id or srv.start_operation(
-        user_query=f"رفع ملف: {fn}",
-        operation_type="file_upload",
-        company_id=company_id,
-        chat_id=chat_id,
-    )
+    with use_session_owner(owner), use_odoo_scope(scope):
+        op_id = srv.start_operation(
+            user_query=f"رفع ملف: {fn}",
+            operation_type="file_upload",
+            company_id=company_id,
+            chat_id=chat_id,
+            operation_id=operation_id,
+        )
     srv.emit_event(
         operation_id=op_id,
         agent="seraj",
@@ -1426,7 +1404,8 @@ async def upload_agent_file_endpoint(
             "upload_operation_id": op_id,
             "upload_chat_id": chat_id,
             "upload_source_file": saved_path.name,
-            "target_company_id": company_id,
+            "target_company_id": company_id or report_dict["header"].get("target_company_id"),
+            "odoo_connection_identity": scope.identity,
         })
         run_id = report_dict["header"]["run_id"]
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -1452,6 +1431,7 @@ async def upload_agent_file_endpoint(
         )
         dry_run_data = {
             "run_id": run_id,
+            "preview_hash": report_dict["preview_hash"],
             "folder": folder_name,
             "summary": summary,
             "status_counts": counts,
@@ -1473,7 +1453,7 @@ async def upload_agent_file_endpoint(
             error=str(exc),
         )
         srv.update_operation_status(op_id, "failed")
-        logger.warning("Excel inspection failed for operation %s: %s", op_id, exc)
+        logger.warning("Excel inspection failed for operation %s: %s", op_id, type(exc).__name__)
         raise HTTPException(status_code=422, detail="تعذّر قراءة الملف وفحصه. تأكد من صحة القالب ثم أعد المحاولة.") from exc
 
     srv.update_operation_status(op_id, "completed")

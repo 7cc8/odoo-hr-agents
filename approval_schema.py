@@ -7,12 +7,14 @@ safe to use and test before writer.py exists.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List
+from uuid import uuid4
 
 
 # مدة صلاحية الاعتماد. القيمة 5 دقائق هي نفسها المعتمدة في المشروع لخطط الاعتماد (approval_plan_schema) وفي
@@ -83,6 +85,7 @@ class Approval:
     approved_row_hashes: List[str]
     expires_at: str  # P4: ISO 8601 string for TTL expiration
     is_consumed: bool  # P4: single-use flag
+    report_hash: str | None = None
 
     @staticmethod
     def from_dict(data: Dict[str, Any]) -> "Approval":
@@ -166,6 +169,7 @@ class Approval:
             approved_row_hashes=list(data["approved_row_hashes"]),
             expires_at=str(expires_at_raw),
             is_consumed=is_consumed,
+            report_hash=data.get('report_hash'),
         )
 
     @staticmethod
@@ -175,7 +179,48 @@ class Approval:
         return Approval.from_dict(raw)
 
 
-def validate_approval_against_report(approval: Approval, report: Dict[str, Any]) -> None:
+def claim_report_execution(report_path: Path) -> Path:
+    """Claim the immutable report in its own directory before an external write."""
+    from execution_control import check_execution
+
+    check_execution()
+    try:
+        marker = Path(report_path).resolve().with_name(".approval-execution")
+        with marker.open("x", encoding="utf-8"):
+            pass
+        return marker
+    except FileExistsError as exc:
+        raise ApprovalAlreadyConsumedError("This report has already been claimed for execution.") from exc
+
+
+def approval_report_hash(report: Dict[str, Any]) -> str:
+    """Bind an approval to the selected destination, references, and preview contents."""
+    data = json.dumps(report, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
+def bind_excel_preview(report: Dict[str, Any]) -> None:
+    """Assign each persisted preview an identity and seal its displayed content."""
+    if "preview_id" in report or "preview_hash" in report:
+        verify_excel_preview(report, report.get("preview_hash"))
+        return
+    report["preview_id"] = uuid4().hex
+    report["preview_hash"] = approval_report_hash(report)
+
+
+def verify_excel_preview(report: Dict[str, Any], presented_hash: str | None) -> None:
+    """Compare the displayed preview, the persisted seal, and current report contents."""
+    seal = report.get("preview_hash")
+    if (
+        not report.get("preview_id") or not isinstance(seal, str) or seal != presented_hash
+        or seal != approval_report_hash({k: v for k, v in report.items() if k != "preview_hash"})
+    ):
+        raise ApprovalReportMismatchError("تغيّرت المعاينة أو تعذّر إثباتها. أعد الفحص قبل الاعتماد.")
+
+
+def validate_approval_against_report(
+    approval: Approval, report: Dict[str, Any], *, require_report_hash: bool = False,
+) -> None:
     """Raises ApprovalReportMismatchError unless the approval corresponds
     exactly to the given dry-run report dict (same run_id, same
     source_hash, and every approved_row_hashes entry is present in the
@@ -197,6 +242,9 @@ def validate_approval_against_report(approval: Approval, report: Dict[str, Any])
             "Approval source_hash does not match report source_hash. "
             "The source file may have changed since approval was granted."
         )
+
+    if (require_report_hash or approval.report_hash is not None) and approval.report_hash != approval_report_hash(report):
+        raise ApprovalReportMismatchError("The approval does not bind the current preview. Approve the preview again.")
 
     report_rows_by_hash = {row["row_hash"]: row for row in report.get("rows", [])}
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import xmlrpc.client
+from datetime import UTC, datetime
+from math import isclose
 from typing import Any, Dict, List, Optional
 
 from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
@@ -77,6 +79,123 @@ SENSITIVE_FIELDS = frozenset({
 _ALLOWED_METHODS = frozenset({"create", "read", "write"})
 
 
+def verify_odoo_readback(read, expected: Dict[str, Any]) -> Dict[str, Any]:
+    """Compare only the effect required by the approved operation."""
+    from execution_control import ExecutionStopped
+
+    try:
+        stored = read()
+    except ExecutionStopped:
+        raise
+    except Exception as exc:
+        return {"readback_verified": None, "verification_status": "unavailable",
+                "error_type": type(exc).__name__}
+    if not isinstance(stored, dict) or not expected or expected.keys() - stored.keys():
+        return {"readback_verified": None, "verification_status": "unavailable"}
+
+    def matches(key, value, actual):
+        if (key.endswith("_id") or key in {"employee_name", "department_name"}) and type(value) is int:
+            if isinstance(actual, (list, tuple)) and actual:
+                actual = actual[0]
+        if type(value) is bool or type(actual) is bool:
+            return actual is value
+        if key in {"check_in", "check_out"} and isinstance(value, str) and isinstance(actual, str):
+            if len(value) < 19 or len(actual) < 19:
+                return False
+            try:
+                def utc_second(text):
+                    stamp = datetime.fromisoformat(text)
+                    return (stamp if stamp.tzinfo is None else
+                            stamp.astimezone(UTC).replace(tzinfo=None)).replace(microsecond=0)
+
+                return utc_second(value) == utc_second(actual)
+            except ValueError:
+                return False
+        if key in {"work_email", "email_from"} and isinstance(value, str) and isinstance(actual, str):
+            return actual.strip().casefold() == value.strip().casefold()
+        if type(value) is float and type(actual) in (int, float):
+            return isclose(actual, value, rel_tol=0, abs_tol=0.000001)
+        return actual == value
+
+    differs = [key for key, value in expected.items() if not matches(key, value, stored[key])]
+    return {"readback_verified": not differs, "verification_status": "mismatch" if differs else "verified",
+            "verification_fields": differs}
+
+
+class InvalidOdooWriteAcknowledgement(ValueError):
+    """Odoo returned an acknowledgement outside the operation's RPC contract."""
+
+
+def require_created_record_id(value: Any) -> int:
+    if type(value) is not int or value <= 0:
+        raise InvalidOdooWriteAcknowledgement("Odoo create did not return a positive integer record ID.")
+    return value
+
+
+def require_update_acknowledgement(value: Any) -> bool:
+    if type(value) is not bool:
+        raise InvalidOdooWriteAcknowledgement("Odoo write did not return a boolean acknowledgement.")
+    return value
+
+
+def write_and_verify_odoo_effect(write, read, expected, *, target_id=None, extra_fields=()):
+    """Dispatch once, then verify the approved effect using the same gateway."""
+    from execution_control import ExecutionStopped, current_execution
+
+    def unverified(status, *, error_type=None):
+        evidence = {"readback_verified": None, "verification_status": "unavailable",
+                    "execution_status": status}
+        if error_type is not None:
+            evidence["error_type"] = error_type
+        return target_id, evidence, {}
+
+    try:
+        acknowledgement = write()
+    except ExecutionStopped:
+        raise
+    except Exception as exc:
+        cause = exc.__cause__ or exc
+        if isinstance(cause, InvalidOdooWriteAcknowledgement):
+            return unverified("inconclusive", error_type=type(cause).__name__)
+        control = current_execution()
+        rejected = isinstance(cause, xmlrpc.client.Fault)
+        status = "inconclusive" if control and control.write_dispatched and not rejected else "failed"
+        return unverified(status, error_type=type(cause).__name__)
+
+    if acknowledgement is False:
+        return unverified("failed")
+    if target_id is not None and acknowledgement is not True:
+        return unverified("inconclusive")
+    record_id = target_id if target_id is not None else acknowledgement
+    if type(record_id) is not int or record_id <= 0:
+        return unverified("inconclusive")
+
+    stored = {}
+
+    def observe():
+        nonlocal stored
+        result = read(record_id, fields=["id", *expected, *extra_fields])
+        if isinstance(result, dict):
+            stored = result
+        return result
+
+    evidence = verify_odoo_readback(observe, {"id": record_id, **expected})
+    verified = evidence["readback_verified"]
+    evidence["execution_status"] = "success" if verified is True else "failed" if verified is False else "inconclusive"
+    return record_id, evidence, stored
+
+
+def odoo_effect_message(evidence, success_message):
+    verified = evidence["readback_verified"]
+    if verified is True:
+        return success_message
+    if verified is False:
+        return "الأثر المقروء من أودو لا يطابق القيم المطلوبة."
+    if evidence["execution_status"] == "inconclusive":
+        return "تعذر إثبات نتيجة العملية في أودو. تحقق من حالتها قبل طلب تنفيذ جديد."
+    return "لم تؤكد أودو تنفيذ العملية."
+
+
 class EnvironmentGuardError(RuntimeError):
     pass
 
@@ -92,12 +211,14 @@ class OdooWriteGateway:
         self.db = db
         self.login = login
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common")
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object")
-        self.uid = self._common.authenticate(self.db, login, password, {})
+        from execution_control import controlled_rpc_proxy, external_call
+
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common")
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object")
+        self.uid = external_call(self._common.authenticate, self.db, login, password, {})
         if not self.uid:
             raise WriteGatewayError("Authentication failed for write gateway.")
-        self._version = self._common.version()
+        self._version = external_call(self._common.version)
 
     @staticmethod
     def _check_environment(db: str) -> None:
@@ -120,8 +241,17 @@ class OdooWriteGateway:
         if model not in ALLOWED_WRITE_MODELS:
             raise WriteGatewayError(f"Model not permitted by write gateway: {model}")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        if scope is not None and scope.company_id is not None:
+            kwargs = dict(kwargs or {})
+            kwargs["context"] = {**kwargs.get("context", {}), "allowed_company_ids": [scope.company_id]}
+        from execution_control import external_call
+
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method, args, kwargs or {},
+            write=method != "read",
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -175,16 +305,23 @@ class OdooWriteGateway:
             return created[0]
         return created
 
+    def read_record(
+        self, model: str, record_id: int, fields: List[str], context: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if type(record_id) is not int or record_id < 1 or set(fields) - (SAFE_WRITE_FIELDS | {"id"}):
+            raise WriteGatewayError("Readback requires a valid record and fields within the write contract.")
+        if context is not None and not isinstance(context, dict):
+            raise WriteGatewayError("context must be a dict when provided.")
+        options: Dict[str, Any] = {"fields": fields}
+        if context is not None:
+            options["context"] = context
+        rows = self._call("read", [[record_id]], options, model=model)
+        return rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+
     def read_employee(
         self, employee_id: int, fields: List[str], context: Optional[Dict[str, Any]] = None
     ) -> Optional[Dict[str, Any]]:
-        kwargs: Dict[str, Any] = {"fields": list(fields)}
-        if context is not None:
-            if not isinstance(context, dict):
-                raise WriteGatewayError("context must be a dict when provided.")
-            kwargs["context"] = context
-        rows = self._call("read", [[employee_id]], kwargs)
-        return rows[0] if rows else None
+        return self.read_record(EMPLOYEE_MODEL, employee_id, fields, context)
 
     def write_record(
         self,

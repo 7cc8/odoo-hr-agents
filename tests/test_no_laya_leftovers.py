@@ -83,10 +83,10 @@ def test_system_prompt_is_coherent_without_laya():
     prompt = svc._build_system_prompt(session, "خالد")
     assert not LAYA_RE.search(prompt)
 
-    sections = prompt.split("مسؤولياتك الصريحة كـ «سراج»:")[1].split("مسؤولية وكيل «فاحص»")[0]
+    sections = prompt.split("هويتك التنفيذية ومسؤولياتك:", 1)[1].split("\n\n", 1)[0]
     assert [int(n) for n in re.findall(r"^(\d+)\. ", sections, re.M)] == [1, 2, 3, 4]
 
-    rules = prompt.split("قواعد العمل والاستعلام الإلزامية الصارمة:")[1]
+    rules = prompt.split("قواعد العمل والاستعلام الإلزامية الصارمة:", 1)[1].split("\n\n", 1)[0]
     assert [int(n) for n in re.findall(r"^(\d+)\. ", rules, re.M)] == list(range(1, 11))
 
 

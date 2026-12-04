@@ -13,6 +13,7 @@
 """
 
 import unittest
+import pytest
 import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -24,6 +25,7 @@ from agent_events_service import get_events_service
 from dry_run_report import build_full_report
 
 
+@pytest.mark.usefixtures("excel_upload_repository")
 class TestAllModularExcelTemplatesUpload(unittest.TestCase):
     API_HEADERS = {"X-API-Key": "test-secret"}
 

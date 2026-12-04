@@ -14,10 +14,46 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import logging
 import re
+from threading import RLock
+from contextlib import contextmanager
+from contextvars import ContextVar
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
 
 logger = logging.getLogger("seraj_session_manager")
+
+
+class SessionAccessError(LookupError):
+    """A session does not belong to the authenticated principal or target."""
+
+
+_session_owner: ContextVar[Optional[str]] = ContextVar("seraj_session_owner", default=None)
+
+
+def current_session_owner() -> Optional[str]:
+    return _session_owner.get()
+
+
+@contextmanager
+def use_session_owner(owner: Optional[str]):
+    token = _session_owner.set(owner)
+    try:
+        yield
+    finally:
+        _session_owner.reset(token)
+
+
+def private_memory_scope() -> Optional[str]:
+    from odoo_config_manager import current_odoo_scope
+
+    owner = current_session_owner()
+    scope = current_odoo_scope()
+    if owner is None:
+        return None
+    if scope is None:
+        raise SessionAccessError("يلزم نطاق اتصال موثوق للوصول إلى الذاكرة.")
+    return hashlib.sha256(f"{owner}:{scope.target_identity}".encode()).hexdigest()
 
 
 class SerajSessionState(TypedDict, total=False):
@@ -44,11 +80,16 @@ class ConversationSession:
     company_id: Optional[int] = None
     company_name: Optional[str] = None
     pending_clarification: Optional[Dict[str, Any]] = None
+    clarification_binding: Optional[Dict[str, Any]] = field(default=None, repr=False)
     pending_action: Optional[Dict[str, Any]] = None
     history: List[Dict[str, Any]] = field(default_factory=list)
     handoffs: List[Dict[str, Any]] = field(default_factory=list)
     checkpoints: List[Dict[str, Any]] = field(default_factory=list)
     active_entities: Dict[str, Any] = field(default_factory=dict)
+    turn_lock: Any = field(default_factory=RLock, repr=False, compare=False)
+    connection_identity: Optional[str] = field(default=None, repr=False)
+    owner: Optional[str] = field(default=None, repr=False)
+    target_identity: Optional[str] = field(default=None, repr=False)
     last_query_topic: Optional[str] = None
     title: Optional[str] = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
@@ -153,6 +194,7 @@ class ConversationSession:
 
     def clear_pending_clarification(self) -> None:
         self.pending_clarification = None
+        self.clarification_binding = None
 
     def clear_pending_action(self) -> None:
         self.pending_action = None
@@ -186,35 +228,79 @@ class SerajSessionManager:
     """مدير الجلسات الموزع للمحادثات."""
 
     _instance: Optional[SerajSessionManager] = None
+    _instance_lock = RLock()
 
     def __init__(self) -> None:
         self.sessions: Dict[str, ConversationSession] = {}
+        self._lock = RLock()
 
     @classmethod
     def get_instance(cls) -> SerajSessionManager:
-        if cls._instance is None:
-            cls._instance = SerajSessionManager()
-        return cls._instance
+        with cls._instance_lock:
+            if cls._instance is None:
+                cls._instance = SerajSessionManager()
+            return cls._instance
+
+    def _authorized(self, session: ConversationSession, *, check_target: bool = True) -> bool:
+        from odoo_config_manager import current_odoo_scope
+
+        owner = current_session_owner()
+        if session.owner != owner:
+            return False
+        if owner is None or not check_target:
+            return True
+        scope = current_odoo_scope()
+        return scope is not None and session.target_identity == scope.target_identity
+
+    def find_session(self, chat_id: str | int, *, check_target: bool = True) -> Optional[ConversationSession]:
+        with self._lock:
+            session = self.sessions.get(str(chat_id))
+            return session if session is not None and self._authorized(session, check_target=check_target) else None
 
     def get_session(self, chat_id: str | int) -> ConversationSession:
-        cid = str(chat_id)
-        if cid not in self.sessions:
-            self.sessions[cid] = ConversationSession(chat_id=cid)
-        return self.sessions[cid]
+        from odoo_config_manager import current_odoo_scope
 
-    def reset_session(self, chat_id: str | int) -> None:
         cid = str(chat_id)
-        if cid in self.sessions:
-            del self.sessions[cid]
+        owner = current_session_owner()
+        scope = current_odoo_scope()
+        with self._lock:
+            if cid in self.sessions:
+                session = self.find_session(cid)
+                if session is None:
+                    raise SessionAccessError("الجلسة غير متاحة في هذا النطاق.")
+                return session
+            if owner is not None and scope is None:
+                raise SessionAccessError("يلزم نطاق اتصال موثوق لإنشاء الجلسة.")
+            session = ConversationSession(chat_id=cid, owner=owner)
+            if owner is not None and scope is not None:
+                session.connection_id = scope.connection_id
+                session.company_id = scope.company_id
+                session.connection_identity = scope.identity
+                session.target_identity = scope.target_identity
+            self.sessions[cid] = session
+            return session
+
+    def reset_session(self, chat_id: str | int) -> bool:
+        session = self.find_session(chat_id)
+        if session is None:
+            return False
+        with session.turn_lock, self._lock:
+            if self.sessions.get(str(chat_id)) is not session:
+                return False
+            del self.sessions[str(chat_id)]
+            return True
 
     def clear_all_sessions(self) -> None:
-        """مسح وتصفير كافة جلسات المحادثة المخزنة في الذاكرة."""
-        self.sessions.clear()
+        with self._lock:
+            session_ids = list(self.sessions)
+        for cid in session_ids:
+            self.reset_session(cid)
 
     def list_sessions(self) -> List[Dict[str, Any]]:
-        """إرجاع قائمة بكافة الجلسات النشطة مرتبة تنازلياً حسب آخر نشاط."""
+        with self._lock:
+            sessions = [s for s in self.sessions.values() if self._authorized(s)]
         result = []
-        for s in sorted(self.sessions.values(), key=lambda x: x.updated_at, reverse=True):
+        for s in sorted(sessions, key=lambda x: x.updated_at, reverse=True):
             display_title = s.title
             if not display_title:
                 display_title = f"جلسة {s.chat_id[:8]}" if s.chat_id.startswith("web_") else s.chat_id

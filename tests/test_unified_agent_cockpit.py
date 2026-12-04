@@ -20,9 +20,9 @@ Unified Multi-Agent Cockpit Acceptance Tests (15 Scenarios)
 15. حماية النطاق والتحقق من الصلاحيات وتوثيق الوصول (404 للعمليات غير الموجودة).
 """
 
-import os
 import json
 import unittest
+import pytest
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
@@ -32,9 +32,12 @@ from agent_events_service import get_events_service, AGENTS_REGISTRY, STATUS_LAB
 from seraj_session_manager import SerajSessionManager
 
 
+@pytest.mark.usefixtures("offline_cockpit_odoo")
 class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(app)
+        from tests.conftest import TEST_WRITE_TOKEN
+
+        self.client = TestClient(app, headers={"X-API-Key": TEST_WRITE_TOKEN})
         self.events_service = get_events_service()
         self.session_manager = SerajSessionManager.get_instance()
 
@@ -111,7 +114,7 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
     def test_scenario_04_update_waits_for_approval_before_katib(self, mock_search):
         mock_search.return_value = {
             "status": "success",
-            "records": [{"id": 55, "name": "فهد الناصر", "job_title": "أخصائي توظيف"}],
+            "records": [{"id": 55, "name": "فهد الناصر", "job_title": "أخصائي توظيف", "company_id": [15, "Fixture"]}],
             "total_count": 1
         }
         chat_id = "test_user_scen_4"
@@ -133,46 +136,35 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
         self.assertEqual(len(katib_write_events), 0)
 
     # 5. رفض الاعتماد -> لا تنفيذ
-    def test_scenario_05_rejection_prevents_execution(self):
-        chat_id = "test_user_scen_5"
-        session = self.session_manager.get_session(chat_id)
-        op_id = self.events_service.start_operation(
-            user_query="تعديل مسمى وظيفي",
-            operation_type="update",
-            chat_id=chat_id,
-            company_id=15
-        )
-        session.pending_action = {
-            "action_type": "update",
-            "record_id": 99,
-            "record_name": "خالد المنصور",
-            "plan_id": "PLAN-TEST-CANCEL"
+    @patch("fahas_service.FahasAgent.search_records")
+    def test_scenario_05_rejection_prevents_execution(self, search):
+        search.return_value = {
+            "status": "success",
+            "records": [{"id": 55, "name": "فهد الناصر", "job_title": "أخصائي توظيف", "company_id": [15, "Fixture"]}],
         }
+        chat_id = "test_user_scen_5"
+        turn = self.client.post("/api/seraj/chat", json={
+            "message": "عدل مسمى فهد الناصر إلى مدير توظيف", "chat_id": chat_id, "company_id": 15,
+        })
+        self.assertEqual(turn.status_code, 200, turn.text)
+        self.assertIsNotNone(turn.json()["pending_action"])
+        op_id = turn.json()["operation_id"]
 
-        # إرسال إلغاء عبر نقطة الاعتماد الموحدة
-        token = os.environ.get("WRITE_API_TOKEN", "unit-test-write-token")
-        res = self.client.post("/api/agents/cancel", json={
-            "chat_id": chat_id,
-            "operation_id": op_id
-        }, headers={"X-API-Key": token})
-        self.assertEqual(res.status_code, 200)
-        data = res.json()
-        self.assertIsNone(data["pending_action"])
-
+        res = self.client.post("/api/agents/cancel", json={"chat_id": chat_id, "operation_id": op_id})
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["execution_status"], "cancelled")
+        self.assertIsNone(res.json()["pending_action"])
         op = self.events_service.get_operation(op_id)
-        events = op.get("events", [])
-        cancel_events = [e for e in events if e.get("event_type") == "plan_cancelled" or "إلغاء" in e.get("description_ar", "")]
-        self.assertGreater(len(cancel_events), 0)
-        # التأكد من عدم وجود أي تنفيذ بواسطة كاتب
-        executed_events = [e for e in events if e.get("status") == "executing_write"]
-        self.assertEqual(len(executed_events), 0)
+        self.assertEqual(op["status"], "cancelled")
+        self.assertEqual(op["execution_stop"], "cancelled")
+        self.assertFalse(any(event["status"] == "executing_write" for event in op["events"]))
 
     # 6. حذف -> يظهر المسار المحكوم نفسه، لا اختصار
     @patch("fahas_service.FahasAgent.search_records")
     def test_scenario_06_deletion_follows_governed_path(self, mock_search):
         mock_search.return_value = {
             "status": "success",
-            "records": [{"id": 42, "name": "فيصل العتيبي", "job_title": "مطور برمجيات", "active": True}],
+            "records": [{"id": 42, "name": "فيصل العتيبي", "job_title": "مطور برمجيات", "active": True, "company_id": [15, "Fixture"]}],
             "total_count": 1
         }
         chat_id = "test_user_scen_6"
@@ -218,7 +210,9 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
 
     # 8. تحديث الصفحة -> استرجاع الحالة دون تكرار التنفيذ
     def test_scenario_08_page_reload_idempotent_recovery(self):
-        op_id = self.events_service.start_operation(
+        from tests.conftest import start_owned_audit_fixture
+
+        op_id = start_owned_audit_fixture(self.events_service, self.client,
             user_query="استعلام استرجاع الحالة",
             operation_type="query",
             chat_id="test_reload_op"
@@ -258,11 +252,11 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
 
     # 10. أحداث مكررة أو متأخرة -> لا تكرر الخطوات ولا تعكس ترتيبها
     def test_scenario_10_after_seq_polling_prevents_duplicates(self):
-        op_id = self.events_service.start_operation(
-            user_query="اختبار التسلسل",
-            operation_type="conversation",
-            chat_id="test_seq_op"
-        )
+        turn = self.client.post("/api/seraj/chat", json={
+            "message": "مرحباً", "chat_id": "test_seq_op", "company_id": 15,
+        })
+        self.assertEqual(turn.status_code, 200, turn.text)
+        op_id = turn.json()["operation_id"]
         e1 = self.events_service.emit_event(
             operation_id=op_id,
             agent="seraj",
@@ -279,20 +273,22 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
         )
 
         # طلب الأحداث بعد التسلسل 2 (الحدث الأخير فقط)
-        res = self.client.get(f"/api/agents/operations/{op_id}/events?after=2")
+        res = self.client.get(f"/api/agents/operations/{op_id}/events?after={e1['sequence']}")
         self.assertEqual(res.status_code, 200)
         events = res.json()["events"]
         self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["sequence"], 3)
+        self.assertEqual(events[0]["sequence"], e2["sequence"])
 
     # 11. عمليتان متزامنتان -> لا تختلط أحداثهما
     def test_scenario_11_concurrent_operations_isolation(self):
-        op_a = self.events_service.start_operation(
+        from tests.conftest import start_owned_audit_fixture
+
+        op_a = start_owned_audit_fixture(self.events_service, self.client,
             user_query="عملية أ",
             operation_type="query",
             chat_id="chat_a"
         )
-        op_b = self.events_service.start_operation(
+        op_b = start_owned_audit_fixture(self.events_service, self.client,
             user_query="عملية ب",
             operation_type="update",
             chat_id="chat_b"
@@ -365,6 +361,10 @@ class TestUnifiedAgentCockpitAcceptance(unittest.TestCase):
         pdf_res = self.client.get("/api/sijil/report/pdf")
         self.assertEqual(pdf_res.status_code, 200)
         self.assertIn("application/pdf", pdf_res.headers.get("content-type", ""))
+        from sijil_audit_service import _rendered_pdf
+
+        self.assertTrue(_rendered_pdf(pdf_res.content))
+        self.assertIn(b"/Type /Page", pdf_res.content)
 
     # 15. مستخدم غير مخول لا يرى الأحداث وتوثيق الوصول الأمني
     def test_scenario_15_invalid_operation_returns_404(self):

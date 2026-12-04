@@ -28,16 +28,24 @@ def test_excel_history_opens_only_the_requested_report(tmp_path, monkeypatch):
     from api.routers import excel
     from web_service import app
 
+    from types import SimpleNamespace
+    from tests.conftest import signed_audit_fixture
+
+    client = TestClient(app)
+    _, binding, _ = signed_audit_fixture(client)
+    monkeypatch.setattr("agent_events_service.get_events_service", lambda: SimpleNamespace(
+        get_operation=lambda key: {**binding, "operation_type": "file_upload"} if key == "op_fixture" else None,
+    ))
     monkeypatch.setattr(excel, "OUTPUT_ROOT", tmp_path)
     for folder, run_id in [("shared_first", "shared"), ("shared_second", "shared"), ("unique_first", "unique")]:
         report_dir = tmp_path / folder
         report_dir.mkdir()
         (report_dir / "dry_run_report.json").write_text(
-            json.dumps({"header": {"run_id": run_id}, "summary": {"template_title": folder}}),
+            json.dumps({"header": {"run_id": run_id, "upload_operation_id": "op_fixture"}, "summary": {"template_title": folder}}),
             encoding="utf-8",
         )
 
-    with TestClient(app) as client:
+    with client:
         runs = client.get("/api/runs").json()
         assert {run["folder"] for run in runs} == {"shared_first", "shared_second", "unique_first"}
         report = client.get("/api/reports/dry-run/shared_second")
@@ -62,7 +70,11 @@ def test_service_catalog_includes_every_mounted_hr_domain():
     source = (Path(__file__).resolve().parents[1] / "frontend/js/hr-services.js").read_text("utf-8")
     domains = source.split("const domains = {", 1)[1].split("};", 1)[0]
     listed = set(re.findall(r'(\w+):\s*"', domains))
-    assert listed == {route.path.split("/")[2] for route in hr.router.routes}
+    # Connection capabilities have their own scoped panel in Settings.
+    capability_routes = {"/api/capabilities", "/api/capabilities/proposal"}
+    mounted = {route.path.split("/")[2] for route in hr.router.routes if route.path not in capability_routes}
+    assert listed == mounted
+    assert {route.path for route in hr.router.routes if route.path.startswith("/api/capabilities")} == capability_routes
 
 
 def test_operations_filter_before_pagination():
@@ -86,13 +98,13 @@ def test_operator_confirmation_requires_user_input(payload):
 def test_document_preview_reused_only_on_same_connection(monkeypatch):
     class Service:
         def __init__(self, repo, gateway):
+            self.repo = repo
             self.drafts = {}
 
     config = {"url": "local", "db": "first", "username": "test", "api_key": "fixture"}
     monkeypatch.setattr(hr, "_document_services", {})
-    monkeypatch.setattr(hr, "_document_connection", None)
-    monkeypatch.setattr(hr, "get_active_odoo_config", lambda: config)
-    monkeypatch.setattr(hr, "OdooReadonlyRepository", lambda: SimpleNamespace(**config))
+    monkeypatch.setattr("odoo_config_manager.get_active_odoo_config", lambda: config)
+    monkeypatch.setattr(hr, "OdooReadonlyRepository", lambda **credentials: SimpleNamespace(**credentials))
     first = hr._document_service(Service, SimpleNamespace)
     first.drafts["example"] = 1
     assert hr._document_service(Service, SimpleNamespace).drafts == {"example": 1}

@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+from execution_control import ExecutionStopped, execution_scope
+
 import os
 import json
 import uuid
@@ -22,7 +24,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_eos_write_gateway import OdooEOSWriteGateway
 from saudi_labor_law_rules import (
     calculate_end_of_service_benefit,
@@ -269,6 +273,7 @@ class EOSService:
         unpaid_salary_days: float = 0.0,
         other_deductions_amount: float = 0.0,
         explicit_is_saudi: Optional[bool] = None,
+        state: str = "confirmed",
     ) -> EOSDryRunResult:
         """
         الفحص التجريبي الاستباقي لتسوية نهاية الخدمة مع تطبيق كافة مواد نظام العمل السعودي.
@@ -416,6 +421,8 @@ class EOSService:
         if is_valid:
             token = f"EOS-{uuid.uuid4().hex[:8].upper()}"
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
+                "_state": state,
                 "name": ref_name,
                 "employee_id": employee_id,
                 "employee_name": emp_name,
@@ -479,6 +486,7 @@ class EOSService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def apply_eos_settlement(
         self,
         approval_token: str,
@@ -503,7 +511,7 @@ class EOSService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token, None)
+        payload = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo, expected_state=state)
         if not payload:
             return EOSExecutionResult(
                 success=False,
@@ -515,7 +523,7 @@ class EOSService:
                 total_settlement_amount=0.0,
                 state="",
                 readback_verified=False,
-                message_ar=f"رمز الموافقة '{approval_token}' غير صالح أو منتهي الصلاحية.",
+                message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية.",
                 audit_logged=False
             )
 
@@ -584,7 +592,8 @@ class EOSService:
             }
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(audit_entry), ensure_ascii=False) + "\n")
 
             msg = (
                 f"تم اعتماد وتسجيل تسوية مكافأة نهاية الخدمة بنجاح في Odoo برقم #{created_id} "
@@ -604,6 +613,8 @@ class EOSService:
                 message_ar=msg,
                 audit_logged=True
             )
+        except ExecutionStopped:
+            raise
         except Exception as e:
             return EOSExecutionResult(
                 success=False,

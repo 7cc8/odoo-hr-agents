@@ -13,7 +13,7 @@ from agent_events_service import get_events_service
 
 @pytest.fixture
 def client():
-    return TestClient(app)
+    return TestClient(app, headers={"X-API-Key": "unit-test-write-token"})
 
 
 class TestMemoryAndOperationsIntegration:
@@ -152,12 +152,23 @@ class TestMemoryAndOperationsIntegration:
 
     def test_seraj_cancel_endpoint(self, client):
         """اختبار نهاية إلغاء واستيقاف العملية الجارية لسراج."""
-        srv = get_events_service()
-        op_id = srv.start_operation(user_query="عملية يتم إلغاؤها فوراً")
+        from hashlib import sha256
+        from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+        from seraj_session_manager import use_session_owner
 
-        res = client.post(f"/api/seraj/cancel/{op_id}")
+        assert client.get("/api/seraj/sessions").status_code == 200
+        owner = "web:" + sha256(client.cookies["seraj_owner"].encode()).hexdigest()
+        srv = get_events_service()
+        with use_session_owner(owner), use_odoo_scope(resolve_odoo_connection()):
+            op_id = srv.start_operation(user_query="عملية يتم إلغاؤها فوراً", operation_type="conversation")
+
+        from execution_control import execution_scope
+
+        with execution_scope(op_id):
+            res = client.post(f"/api/seraj/cancel/{op_id}")
         assert res.status_code == 200
         assert res.json()["status"] == "success"
+        assert res.json()["execution_status"] == "cancelled"
 
         op = srv.get_operation(op_id)
         assert op["status"] == "cancelled"

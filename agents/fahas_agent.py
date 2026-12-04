@@ -227,19 +227,20 @@ class FahasAgent(BaseAgent):
 
         perception = perception or {}
         operation = perception.get("operation") or ("count" if task_data.get("task_type") == "count_records" else "search")
-        model = perception.get("model") or task_data.get("params", {}).get("model", "hr.employee")
-        domain = perception.get("domain") or task_data.get("params", {}).get("domain", [])
-        fields = perception.get("fields") or task_data.get("params", {}).get("fields", [])
+        supplied_params = task_data.get("params", {})
+        hints = supplied_params if isinstance(supplied_params, dict) else {}
+        model = perception.get("model") or hints.get("model", "hr.employee")
+        domain = perception.get("domain") or hints.get("domain", [])
+        fields = perception.get("fields") or hints.get("fields", [])
 
         plan = AgentPlan(plan_id=f"fahas_plan_{self.iteration_count}")
 
-        # خطوة 1: استعلام البيانات (action: query)
         task_type = task_data.get("task_type") or ("count_records" if operation == "count" else "search_records")
-        params = task_data.get("params") or {
-            "model": model,
-            "domain": domain,
-            "fields": fields,
-        }
+        params = supplied_params
+        if "params" not in task_data and task_type in {"count_records", "search_records"}:
+            params = {"model": model, "domain": domain}
+            if task_type == "search_records":
+                params["fields"] = fields
 
         plan.add_step({
             "action": "query",
@@ -252,7 +253,7 @@ class FahasAgent(BaseAgent):
         })
         
         # خطوة 2: التحقق من الاتساق (إذا كانت count مع company_id)
-        if task_type == "count_records" and params.get("company_id"):
+        if task_type == "count_records" and isinstance(params, dict) and params.get("company_id"):
             plan.add_step({
                 "action": "verify_consistency",
                 "model": params.get("model") or model,
@@ -279,6 +280,8 @@ class FahasAgent(BaseAgent):
     
     def execute(self, plan: AgentPlan) -> Dict[str, Any]:
         """تنفيذ خطوات الخطة"""
+        from agents.tool_registry import TOOL_ERROR_MESSAGES, tool_failure, tool_result_status
+
         op_id = getattr(self.current_goal, "objective", None)
         if isinstance(op_id, dict):
             op_id = op_id.get("operation_id") or op_id.get("context", {}).get("operation_id")
@@ -309,79 +312,98 @@ class FahasAgent(BaseAgent):
         
         for i, step in enumerate(plan.steps):
             action = step.get("action")
-            
+            failure = None
+
             try:
                 if action in ["query", "execute_task"]:
                     task_type = step.get("task_type") or ("count_records" if step.get("operation") == "count" else "search_records")
-                    params = step.get("params") or {
-                        "model": step.get("model", "hr.employee"),
-                        "domain": step.get("domain", []),
-                        "fields": step.get("fields", []),
-                    }
+                    defaults = {"model": step.get("model", "hr.employee"), "domain": step.get("domain", [])}
+                    if task_type == "search_records":
+                        defaults["fields"] = step.get("fields", [])
+                    params = step.get("params", defaults)
                     
                     registry = ToolRegistry.get_instance()
-                    if registry.get_tool(task_type):
-                        task_result = registry.execute_tool(
-                            tool_name=task_type,
-                            agent_name="fahas",
-                            args=params,
-                        )
-                    else:
-                        task_result = self.fahas_service.execute_query_task(task_type, params)
-                            
+                    task_result = registry.execute_tool(
+                        task_type, "fahas", params, read_only=True,
+                        legacy_reader=self.fahas_service.execute_query_task,
+                    )
+
+                    outcome = tool_result_status(task_type, task_result)
+                    if outcome in TOOL_ERROR_MESSAGES:
+                        failure = outcome, TOOL_ERROR_MESSAGES[outcome]
+                        raise RuntimeError(failure[1])
                     results["data"] = task_result
                     results["steps_executed"].append({
                         "step": i,
                         "action": action,
                         "status": "success",
+                        "tool_status": outcome,
                     })
                     plan.mark_step_complete(i)
                 
                 elif action == "verify_consistency":
-                    if task_result and isinstance(task_result, dict):
-                        model = step.get("model")
-                        company_id = task_result.get("company_id")
-                        count = task_result.get("count", 0)
-                        
+                    count = task_result.get("count") if isinstance(task_result, dict) else None
+                    total_count = None
+                    status = "execution_failure"
+                    if type(count) is int and count >= 0:
                         try:
-                            registry = ToolRegistry.get_instance()
-                            if registry.get_tool("count_records"):
-                                total_result = registry.execute_tool(
-                                    tool_name="count_records",
-                                    agent_name="fahas",
-                                    args={"model": model, "company_id": None},
-                                )
-                            else:
-                                total_result = self.fahas_service.execute_query_task(
-                                    "count_records",
-                                    {"model": model, "company_id": None}
-                                )
-                            total_count = total_result.get("count", 0) if isinstance(total_result, dict) else 0
-                            is_consistent = count <= total_count
-                            
-                            results["consistency_check"] = {
-                                "company_count": count,
-                                "total_count": total_count,
-                                "is_consistent": is_consistent,
-                                "message": f"عدد الشركة ({count}) {'≤' if is_consistent else '>'} الإجمالي ({total_count})"
-                            }
-                        except Exception as e:
-                            results["consistency_check"] = {
-                                "error": str(e),
-                                "is_consistent": None,
-                            }
-                    
+                            total_args = {"model": step.get("model")}
+                            if params.get("connection_id") is not None:
+                                total_args["connection_id"] = params["connection_id"]
+                            total_result = registry.execute_tool(
+                                "count_records", "fahas", total_args, read_only=True,
+                                legacy_reader=self.fahas_service.execute_query_task,
+                            )
+                            status = tool_result_status("count_records", total_result)
+                            total_count = total_result.get("count") if isinstance(total_result, dict) else None
+                        except Exception as exc:
+                            failure = tool_failure(exc)
+
+                    if failure is None and (
+                        status != "success" or type(total_count) is not int or total_count < 0
+                    ):
+                        code = status if status in TOOL_ERROR_MESSAGES else "execution_failure"
+                        failure = code, TOOL_ERROR_MESSAGES[code]
+
+                    if failure is not None:
+                        status, message = failure
+                        is_consistent = None
+                        results["consistency_check"] = {
+                            "tool_status": status, "error": message, "is_consistent": None,
+                        }
+                    else:
+                        is_consistent = count <= total_count
+                        message = f"عدد الشركة ({count}) {'≤' if is_consistent else '>'} الإجمالي ({total_count})"
+                        results["consistency_check"] = {
+                            "company_count": count,
+                            "total_count": total_count,
+                            "is_consistent": is_consistent,
+                            "message": message,
+                        }
+
+                    results["steps_executed"].append({
+                        "step": i,
+                        "action": action,
+                        "status": "success" if is_consistent is True else "failed",
+                        "tool_status": status,
+                    })
+                    if is_consistent is not True:
+                        plan.mark_step_failed(i, message)
+                        results["status"] = "failed"
+                        break
                     plan.mark_step_complete(i)
-            
+
             except Exception as e:
-                logger.error(f"Step {i} failed: {e}")
+                code, message = failure or tool_failure(e)
+                logger.warning("Fahas step %s failed (%s)", i, code)
                 results["steps_executed"].append({
                     "step": i,
                     "action": action,
                     "status": "error",
-                    "error": str(e),
+                    "tool_status": code,
+                    "error": message,
                 })
-                plan.mark_step_failed(i, str(e))
+                plan.mark_step_failed(i, message)
                 results["status"] = "error"
                 break
         
@@ -419,6 +441,15 @@ class FahasAgent(BaseAgent):
         status = result.get("status")
         data = result.get("data")
         goal_str = str(getattr(goal, "objective", ""))
+
+        check = result.get("consistency_check")
+        if check is not None and check.get("is_consistent") is not True:
+            issue = check.get("error") or check.get("message") or "تعذّر إثبات اتساق النتائج."
+            return AgentReflection(
+                success=False,
+                confidence=0.0,
+                issues=[issue],
+            )
 
         if status in ["error", "failed", "no_results"] or (isinstance(data, list) and len(data) == 0 and "غير موجود" in goal_str):
             return AgentReflection(

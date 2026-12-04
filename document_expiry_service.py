@@ -25,14 +25,20 @@ from __future__ import annotations
 
 import os
 import json
+from tempfile import mkdtemp
 from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from odoo_readonly_repository import OdooReadonlyRepository
 from eos_service import detect_employee_nationality
 
 EXPIRY_OUTPUT_DIR = os.path.join(os.path.dirname(__file__), "output", "expiries")
+
+def expiry_report_html_path(scan_date: str) -> Path:
+    return Path(EXPIRY_OUTPUT_DIR) / f"expiry_report_{scan_date.replace('-', '')}.html"
+
 EXPIRY_AUDIT_LOG = os.path.join(os.path.dirname(__file__), "logs", "expiry_monitor_log.jsonl")
 
 # تصنيفات الوثائق وتفاصيلها النظامية
@@ -673,30 +679,37 @@ class DocumentExpiryService:
         """
         توليد تقرير PDF رسمي لمخرجات فحص الصلاحيات باستخدام Playwright.
         """
-        html_content = self.render_html_report(scan_res)
-        fname = output_filename or f"expiry_report_{scan_res.scan_date.replace('-', '')}.html"
-        html_path = os.path.join(EXPIRY_OUTPUT_DIR, fname)
-        pdf_path = html_path.replace(".html", ".pdf")
+        pdf_path, _ = self.generate_report(scan_res, output_filename)
+        return str(pdf_path) if pdf_path is not None else None
 
-        with open(html_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
+    def generate_report(
+        self,
+        scan_res: DocumentExpiryScanResult,
+        output_filename: Optional[str] = None,
+    ) -> tuple[Path | None, Path]:
+        """Generate both artifacts in a directory exclusive to this invocation."""
+        html_content = self.render_html_report(scan_res)
+        report_dir = Path(mkdtemp(prefix="expiry-", dir=EXPIRY_OUTPUT_DIR))
+        name = Path(output_filename).stem if output_filename else f"expiry_report_{scan_res.scan_date.replace('-', '')}"
+        html_path = report_dir / f"{name}.html"
+        pdf_path = html_path.with_suffix(".pdf")
+        html_path.write_text(html_content, encoding="utf-8")
 
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 page = browser.new_page()
-                page.goto(f"file:///{os.path.abspath(html_path).replace(chr(92), '/')}")
+                page.goto(html_path.resolve().as_uri())
                 page.wait_for_timeout(500)
                 page.pdf(
-                    path=pdf_path,
+                    path=str(pdf_path),
                     format="A4",
                     landscape=True,
                     print_background=True,
                     margin={"top": "8mm", "bottom": "8mm", "left": "10mm", "right": "10mm"},
                 )
                 browser.close()
-            return pdf_path if os.path.exists(pdf_path) else None
+            return (pdf_path if pdf_path.is_file() else None), html_path
         except Exception:
-            # في حال عدم توفر Playwright يعود بمسار HTML كبديل معتمد
-            return None
+            return None, html_path

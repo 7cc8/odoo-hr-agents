@@ -65,7 +65,7 @@ class WebServiceTests(unittest.TestCase):
         self.assertIn("telegram", data)
 
     def test_get_runs_returns_list(self):
-        response = self.client.get("/runs")
+        response = self.client.get("/runs", headers={"X-API-Key": "unit-test-write-token"})
         self.assertEqual(response.status_code, 200)
         self.assertIsInstance(response.json(), list)
 
@@ -122,6 +122,7 @@ class WebServiceTests(unittest.TestCase):
         with open(xlsx_path, "rb") as f:
             dry_run_res = self.client.post(
                 "/dry-run",
+                headers={"X-API-Key": "unit-test-write-token"},
                 files={"file": ("test_import.xlsx", f, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
             )
 
@@ -137,7 +138,7 @@ class WebServiceTests(unittest.TestCase):
         run_id = report_data["header"]["run_id"]
 
         # Test GET /dry-run/{run_id} (Section 3)
-        get_res = self.client.get(f"/dry-run/{run_id}")
+        get_res = self.client.get(f"/dry-run/{run_id}", headers={"X-API-Key": "unit-test-write-token"})
         self.assertEqual(get_res.status_code, 200)
         self.assertEqual(get_res.json()["run_id"], run_id)
 
@@ -147,6 +148,7 @@ class WebServiceTests(unittest.TestCase):
             headers={"X-API-Key": "unit-test-write-token"},
             json={
                 "report_path": report_file_path,
+                "preview_hash": report_data["preview_hash"],
                 "input_path": input_file_path,
                 "approved_by": "خالد",
                 "rows": [2],
@@ -165,6 +167,9 @@ class WebServiceTests(unittest.TestCase):
                 {"excel_row_number": 2, "final_status": "rejected", "row_hash": "hash2"},
             ],
         }
+        from approval_schema import bind_excel_preview
+
+        bind_excel_preview(fake_report)
         rep_file = self.tmpdir / "dry_run_report.json"
         rep_file.write_text(json.dumps(fake_report), encoding="utf-8")
 
@@ -173,6 +178,7 @@ class WebServiceTests(unittest.TestCase):
             headers={"X-API-Key": "unit-test-write-token"},
             json={
                 "report_path": str(rep_file),
+                "preview_hash": fake_report["preview_hash"],
                 "input_path": "dummy.xlsx",
                 "approved_by": "خالد",
                 "rows": [2],
@@ -203,7 +209,7 @@ class WebServiceTests(unittest.TestCase):
     # Acceptance Test 3.2.3: /write invokes run_writer() with exact signature
     @patch("writer.run_writer")
     @patch("web_service.OdooWriteGateway")
-    @patch("web_service.OdooReadonlyRepository")
+    @patch("odoo_agent_tools._get_repository")
     def test_write_calls_run_writer_with_exact_signature(self, mock_repo, mock_gw, mock_writer):
         mock_writer.return_value = {
             "footer": {"status_counts": {"created": 1, "failed": 0, "skipped": 0}},
@@ -211,14 +217,29 @@ class WebServiceTests(unittest.TestCase):
             "results_path": "output/test.jsonl",
         }
 
-        # Create valid report and approval
+        import hashlib
+
+        from approval_schema import approval_report_hash, bind_excel_preview
+        from odoo_config_manager import resolve_odoo_connection
+
+        config = {"url": "https://odoo.invalid", "db": "fixture", "username": "fixture", "api_key": "fixture"}
+        self.enterContext(patch("odoo_config_manager.get_active_odoo_config", return_value=config))
+        mock_repo.return_value.get_company_ids.return_value = [15]
+        inp_p = self.tmpdir / "test.xlsx"
+        create_sample_xlsx(inp_p)
+        source_hash = hashlib.sha256(inp_p.read_bytes()).hexdigest()
+        scope = resolve_odoo_connection("default")
+
         report_data = {
-            "header": {"run_id": "run_test_1", "source_hash": "hash123", "source_file_name": "test.xlsx"},
+            "header": {"run_id": "run_test_1", "source_hash": source_hash, "source_file_name": "test.xlsx",
+                       "target_company_id": 15, "odoo_connection_identity": scope.identity},
             "rows": [{"excel_row_number": 2, "final_status": "accepted", "row_hash": "rowhash2"}],
         }
+        bind_excel_preview(report_data)
         approval_data = {
             "run_id": "run_test_1",
-            "source_hash": "hash123",
+            "source_hash": source_hash,
+            "report_hash": approval_report_hash(report_data),
             "source_file_name": "test.xlsx",
             "approved_by": "خالد",
             **new_approval_timestamps(),
@@ -226,10 +247,8 @@ class WebServiceTests(unittest.TestCase):
         }
         rep_p = self.tmpdir / "dry_run_report.json"
         app_p = self.tmpdir / "approval.json"
-        inp_p = self.tmpdir / "test.xlsx"
         rep_p.write_text(json.dumps(report_data), encoding="utf-8")
         app_p.write_text(json.dumps(approval_data), encoding="utf-8")
-        create_sample_xlsx(inp_p)
 
         res = self.client.post(
             "/write",
@@ -242,28 +261,38 @@ class WebServiceTests(unittest.TestCase):
                 "max_rows": 5,
             },
         )
-        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.status_code, 200, res.text)
         mock_writer.assert_called_once()
         args, kwargs = mock_writer.call_args
         self.assertEqual(Path(args[0]).resolve(), inp_p.resolve())
         self.assertEqual(Path(args[1]).resolve(), rep_p.resolve())
         self.assertEqual(Path(args[2]).resolve(), app_p.resolve())
+        self.assertEqual(args[4].company_id, 15)
+        self.assertIs(args[5], mock_gw.return_value)
         self.assertEqual(kwargs["company_id"], 15)
         self.assertEqual(kwargs["max_rows"], 5)
 
     # Acceptance Test 3.2.4: /write/{run_id}/stream reads lines as SSE
     def test_write_stream_reads_lines(self):
+        from unittest.mock import Mock
         run_id = "stream_run_123"
         out_folder = Path("output") / f"{run_id}_20261005"
         out_folder.mkdir(parents=True, exist_ok=True)
         results_file = out_folder / f"writer_results_{run_id}.jsonl"
-        results_file.write_text(
-            json.dumps({"record_type": "row", "status": "created", "name": "أحمد"}) + "\n" +
-            json.dumps({"record_type": "footer", "status_counts": {"created": 1}}) + "\n",
-            encoding="utf-8"
-        )
+        from tests.conftest import signed_audit_fixture
+        from dataclasses import replace
+        from odoo_config_manager import resolve_odoo_connection
 
-        res = self.client.get(f"/write/{run_id}/stream")
+        scope = replace(resolve_odoo_connection("default"), company_id=7)
+        _, binding, _ = signed_audit_fixture(self.client, scope=scope)
+        with patch("odoo_agent_tools._get_repository", return_value=Mock(get_company_ids=lambda: [7])):
+            results_file.write_text(
+                json.dumps({**binding, "record_type": "header", "run_id": run_id, "target_company_id": 7}) + "\n" +
+                json.dumps({"record_type": "row", "status": "created", "name": "أحمد"}) + "\n" +
+            json.dumps({"record_type": "footer", "status_counts": {"created": 1}}) + "\n",
+                encoding="utf-8",
+            )
+            res = self.client.get(f"/write/{run_id}/stream")
         self.assertEqual(res.status_code, 200)
         self.assertIn("text/event-stream", res.headers["content-type"])
         self.assertIn("data: ", res.text)

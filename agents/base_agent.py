@@ -258,6 +258,8 @@ class BaseAgent(ABC):
         الحلقة الرئيسية للوكيل:
         Goal → Perceive → Plan → Execute → Reflect → (Retry if needed)
         """
+        from execution_control import ExecutionStopped, check_execution
+
         self.current_goal = goal
         self.iteration_count = 0
         start_time = datetime.now(timezone.utc)
@@ -267,10 +269,12 @@ class BaseAgent(ABC):
         
         try:
             # 1. Perception: فهم السياق
+            check_execution()
             perception = self._call_perceive(goal, context)
             self._log_trace("PERCEIVE", perception if isinstance(perception, dict) else {})
             
             # 2. Planning: وضع خطة
+            check_execution()
             plan = self._call_plan(goal, perception)
             self.current_plan = plan
             steps_cnt = (
@@ -284,7 +288,9 @@ class BaseAgent(ABC):
                 self.iteration_count += 1
                 
                 # تنفيذ الخطة
+                check_execution()
                 result = self._call_execute(plan, perception)
+                check_execution()
                 status_val = result.get("status") if isinstance(result, dict) else "completed"
                 self._log_trace("EXECUTE", {"iteration": self.iteration_count, "status": status_val})
                 
@@ -307,6 +313,7 @@ class BaseAgent(ABC):
                     "should_retry": should_retry,
                 })
                 
+                check_execution()
                 # إذا نجح أو اكتمل التقييم بدون إعادة محاولة → خروج
                 if success and (conf >= 0.7 or not should_retry):
                     plan_steps = (
@@ -355,6 +362,8 @@ class BaseAgent(ABC):
                 "trace": self.trace_log,
             }
             
+        except ExecutionStopped:
+            raise
         except Exception as e:
             self._log_trace("ERROR", {"error": str(e)})
             logger.error(f"Agent {self.name} failed: {e}", exc_info=True)

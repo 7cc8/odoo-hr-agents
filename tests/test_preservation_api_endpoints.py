@@ -310,7 +310,7 @@ class TestRunsEndpointPreservation:
     
     def test_runs_returns_list_structure(self):
         """Property: Runs endpoint returns list of runs"""
-        response = client.get("/api/runs")
+        response = client.get("/api/runs", headers={"X-API-Key": "unit-test-write-token"})
         
         assert response.status_code == 200
         data = response.json()

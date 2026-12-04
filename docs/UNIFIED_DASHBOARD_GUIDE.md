@@ -1,5 +1,7 @@
 # 🌟 دليل استخدام الواجهة الموحدة - Seraj HR Agents
 
+> **مرجع تاريخي.** يوثق نسخة سابقة من الواجهة وخطوات تشغيل LangGraph. راجع دليل التشغيل في README للواجهة الحالية. [عمارة التشغيل الحالية](RUNTIME_ARCHITECTURE.md)
+
 ## 📌 نظرة عامة
 
 الواجهة الموحدة هي صفحة ويب واحدة تجمع جميع مكونات نظام Seraj HR Agents:
@@ -262,7 +264,7 @@ Toast: تمت المعالجة بنجاح! 🎉
 ### المنافذ (Ports)
 - **FastAPI**: `http://localhost:8000`
 - **LangGraph Studio**: `http://localhost:2024`
-- **Odoo Production**: `https://odooprosys-hr19.odoo.com/`
+- **Odoo Production**: `https://odoo.example.invalid/`
 
 ### المتطلبات
 - Python 3.11+
@@ -273,9 +275,9 @@ Toast: تمت المعالجة بنجاح! 🎉
 ### المتغيرات البيئية (.env)
 ```bash
 # Odoo
-ODOO_URL=https://odooprosys-hr19.odoo.com/
-ODOO_DB=odooprosys-hr19-main-37916265
-ODOO_USERNAME=khaled
+ODOO_URL=https://odoo.example.invalid/
+ODOO_DB=example_db
+ODOO_USERNAME=operator@example.invalid
 ODOO_API_KEY=your_api_key
 
 # Telegram (اختياري)

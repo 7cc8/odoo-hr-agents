@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-import xmlrpc.client
+from odoo_write_gateway import require_created_record_id, require_update_acknowledgement
+from execution_control import controlled_rpc_proxy, external_call
 from datetime import datetime, date
-from typing import Any, Dict, List, Optional
+from typing import Literal, Any, Dict, List, Optional
 
 from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
 
@@ -32,8 +33,8 @@ class OdooContractWriteGateway:
         self.db = db
         self.login = username
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
         self.uid = self._common.authenticate(self.db, username, password, {})
         if not self.uid:
             raise ContractWriteGatewayError("فشل مصادقة بوابة عقود العمل في Odoo.")
@@ -53,8 +54,9 @@ class OdooContractWriteGateway:
         if method not in _ALLOWED_METHODS:
             raise ContractWriteGatewayError(f"الإجراء '{method}' غير مصرح به عبر بوابة العقود.")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method,
+            args, kwargs or {}, write=method not in {"read", "search_read"},
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -80,7 +82,7 @@ class OdooContractWriteGateway:
         contract_type_id: Optional[int] = None,
         gosi_deduction: bool = True,
         notes: Optional[str] = None,
-    ) -> int:
+    ) -> int | Literal[False]:
         """
         تحديث أو إنشاء عقد عمل وهيكلة أجور للموظف (hr.version) في Odoo.
         """
@@ -121,17 +123,17 @@ class OdooContractWriteGateway:
 
         if existing_versions and isinstance(existing_versions, list) and len(existing_versions) > 0:
             first_item = existing_versions[0]
-            version_id = int(first_item["id"]) if isinstance(first_item, dict) else int(first_item)
-            self._call(CONTRACT_VERSION_MODEL, "write", [[version_id], vals])
-            return version_id
+            version_id = first_item.get("id") if isinstance(first_item, dict) else first_item
+            if type(version_id) is not int or version_id <= 0:
+                raise ContractWriteGatewayError("أرجعت أودو معرّف عقد غير صالح قبل التحديث.")
+            written = self._call(CONTRACT_VERSION_MODEL, "write", [[version_id], vals])
+            return version_id if require_update_acknowledgement(written) else False
         else:
             # إنشاء سجل عقد/نسخة جديد للموظف
             vals["employee_id"] = employee_id
             vals["name"] = f"عقد عمل - موظف #{employee_id}"
             created_id = self._call(CONTRACT_VERSION_MODEL, "create", [vals])
-            if isinstance(created_id, list):
-                raise ContractWriteGatewayError("أرجعت Odoo قائمة بدلاً من معرّف سجل منفرد.")
-            return int(created_id)
+            return require_created_record_id(created_id)
 
     def read_contract(
         self,

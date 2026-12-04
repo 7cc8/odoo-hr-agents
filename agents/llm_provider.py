@@ -9,6 +9,8 @@ LLM Provider Manager - إدارة مزودي النماذج اللغوية
 """
 from __future__ import annotations
 
+from execution_control import external_response
+
 import json
 import logging
 import os
@@ -53,7 +55,7 @@ class LLMProvider:
 
         # وضع التبديل التلقائي (Auto):
         # 1. إذا كان المشغل النشط سحابياً وله مفتاح، أو كان مفتاح الـ API متوفراً
-        cloud_key = self.config.get("cloud", {}).get("api_key") or os.environ.get("OPENROUTER_API_KEY") or os.environ.get("LLM_API_KEY")
+        cloud_key = self.config.get("cloud", {}).get("api_key")
         if active == "cloud" and cloud_key:
             return "cloud"
 
@@ -63,7 +65,7 @@ class LLMProvider:
             local_url = self.config.get("local", {}).get("base_url", "http://localhost:11434/v1")
             clean_url = local_url.replace('/v1', '').rstrip('/') + '/api/tags'
             req = urllib.request.Request(clean_url, headers={"User-Agent": "OdooHRAgents/1.0"})
-            with urllib.request.urlopen(req, timeout=2) as response:
+            with external_response(urllib.request.urlopen, req, timeout=2) as response:
                 if response.status == 200:
                     logger.info("Ollama detected locally")
                     return "ollama"
@@ -124,7 +126,7 @@ class LLMProvider:
                 return res
 
             # التبديل التلقائي إذا تعثر المحلي وتوفر مفتاح سحابي:
-            cloud_key = self.config.get("cloud", {}).get("api_key") or os.environ.get("OPENROUTER_API_KEY") or os.environ.get("LLM_API_KEY")
+            cloud_key = self.config.get("cloud", {}).get("api_key")
             if cloud_key and mode == "auto" and fallback_enabled:
                 logger.warning("Local Ollama unavailable. Automatically switching to Cloud AI provider fallback...")
                 cloud_res = self._call_cloud(messages, tools, temperature)
@@ -184,7 +186,7 @@ class LLMProvider:
             }
             
             req = urllib.request.Request(url, data=data, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as response:
+            with external_response(urllib.request.urlopen, req, timeout=timeout) as response:
                 result = json.loads(response.read().decode("utf-8"))
                 
                 if result.get("choices"):
@@ -216,12 +218,11 @@ class LLMProvider:
     ) -> Dict[str, Any]:
         """استدعاء المشغل السحابي مع دعم أي مشغل متوافق ومفتاح API"""
         try:
-            import urllib.request
-            import urllib.error
+            from llm_config_manager import cloud_failure_message, open_provider_request
 
             cloud_cfg = self.config.get("cloud", {})
             base_url = cloud_cfg.get("base_url") or "https://openrouter.ai/api/v1"
-            api_key = cloud_cfg.get("api_key") or os.environ.get("OPENROUTER_API_KEY") or os.environ.get("LLM_API_KEY")
+            api_key = cloud_cfg.get("api_key")
             cloud_model = cloud_cfg.get("model") or "openrouter/auto"
             timeout = int(cloud_cfg.get("timeout", 45))
 
@@ -249,21 +250,13 @@ class LLMProvider:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
 
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key.strip()}",
-                "User-Agent": "OdooHRAgents/1.0",
-                "HTTP-Referer": "http://localhost:8000",
-                "X-Title": "Odoo HR Agents",
-            }
-
             deadline = time.monotonic() + timeout
             for _ in range(2):
                 remaining = deadline - time.monotonic()
                 if remaining <= 1:
                     break
-                req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
-                with urllib.request.urlopen(req, timeout=remaining) as response:
+                with external_response(open_provider_request, base_url, url, api_key,
+                                       data=json.dumps(payload).encode("utf-8"), timeout=remaining) as response:
                     result = json.load(response)
                 choice = (result.get("choices") or [{}])[0]
                 message = choice.get("message") or {}
@@ -277,9 +270,9 @@ class LLMProvider:
                     break
                 payload["max_tokens"] = min(payload["max_tokens"] * 2, 4096)
         except Exception as e:
-            logger.error(f"Cloud provider error: {e}")
+            logger.error("Cloud provider error (%s).", type(e).__name__)
             return {
-                "content": f"واجه المشغل السحابي خطأ: {e}",
+                "content": cloud_failure_message(e),
                 "tool_calls": None,
                 "provider": "cloud_error",
             }

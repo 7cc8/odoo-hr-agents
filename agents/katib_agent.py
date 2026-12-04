@@ -29,6 +29,10 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from agents.base_agent import BaseAgent
 from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
+from odoo_config_manager import (
+    OdooConnectionScopeError, OdooExecutionScope, current_odoo_scope,
+    require_odoo_target, resolve_odoo_connection, resolve_odoo_write_credentials, use_odoo_scope,
+)
 from odoo_write_gateway import OdooWriteGateway, WriteGatewayError, EnvironmentGuardError
 from odoo_delete_gateway import (
     OdooDeleteGateway,
@@ -115,49 +119,41 @@ class KatibAgent(BaseAgent):
         logger.info(f"✅ Katib Agent initialized: {self.name}")
 
     def _get_gateway(self) -> OdooWriteGateway:
-        """الحصول على بوابة الكتابة مع فحص الأمان"""
-        if self._gateway is not None:
-            return self._gateway
-
-        url = self._url or os.environ.get("ODOO_URL", "")
-        db = self._db or os.environ.get("ODOO_DB", "")
-        login = self._login or os.environ.get("ODOO_USER") or os.environ.get("ODOO_USERNAME", "")
-        password = self._password or os.environ.get("ODOO_API_KEY", "")
-
-        if not all([url, db, login, password]):
-            raise KatibSecurityError("بيانات الاتصال ببوابة الكتابة غير مكتملة في ملف البيئة.")
-
-        # فحص البيئة (حارس)
-        all_allowed_dbs = ALLOWED_TEST_DBS | ALLOWED_DEV_DBS
-        if db not in all_allowed_dbs:
-            raise KatibSecurityError(
-                f"حارس البيئة: قاعدة البيانات «{db}» غير مدرجة ضمن بيئات الاختبار المصرح بالكتابة فيها."
-            )
-
-        self._gateway = OdooWriteGateway(url=url, db=db, login=login, password=password)
-        return self._gateway
+        scope = current_odoo_scope()
+        gateway = self._gateway
+        if gateway is not None:
+            if scope is not None:
+                resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+            return gateway
+        config = resolve_odoo_write_credentials(self._url, self._db, self._login, self._password)
+        if config["db"] not in (ALLOWED_TEST_DBS | ALLOWED_DEV_DBS):
+            raise KatibSecurityError("حارس البيئة: اتصال Odoo المحدد غير مصرح به للكتابة.")
+        return OdooWriteGateway(url=config["url"], db=config["db"], login=config["username"], password=config["api_key"])
 
     def _get_delete_gateway(self) -> OdooDeleteGateway:
-        """الحصول على بوابة الحذف المعزولة"""
-        if self._delete_gateway is not None:
-            return self._delete_gateway
+        scope = current_odoo_scope()
+        gateway = self._delete_gateway
+        if gateway is not None:
+            if scope is not None:
+                resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+            return gateway
+        config = resolve_odoo_write_credentials(self._url, self._db, self._login, self._password)
+        if config["db"] not in (ALLOWED_TEST_DBS | ALLOWED_DEV_DBS):
+            raise KatibSecurityError("حارس البيئة: اتصال Odoo المحدد غير مصرح به للكتابة.")
+        return OdooDeleteGateway(url=config["url"], db=config["db"], login=config["username"], password=config["api_key"])
 
-        url = self._url or os.environ.get("ODOO_URL", "")
-        db = self._db or os.environ.get("ODOO_DB", "")
-        login = self._login or os.environ.get("ODOO_USER") or os.environ.get("ODOO_USERNAME", "")
-        password = self._password or os.environ.get("ODOO_API_KEY", "")
-
-        if not all([url, db, login, password]):
-            raise KatibSecurityError("بيانات الاتصال ببوابة الحذف المعزولة غير مكتملة في ملف البيئة.")
-
-        all_allowed_dbs = ALLOWED_TEST_DBS | ALLOWED_DEV_DBS
-        if db not in all_allowed_dbs:
-            raise KatibSecurityError(
-                f"حارس البيئة: قاعدة البيانات «{db}» غير مصرح بالحذف فيها نهائياً."
-            )
-
-        self._delete_gateway = OdooDeleteGateway(url=url, db=db, login=login, password=password)
-        return self._delete_gateway
+    def _planning_scope(self) -> OdooExecutionScope:
+        scope = current_odoo_scope()
+        if scope is not None:
+            return scope
+        gateway = self._gateway or self._delete_gateway
+        if gateway is not None:
+            config = resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+            return OdooExecutionScope("explicit", config)
+        if any((self._url, self._db, self._login, self._password)):
+            config = resolve_odoo_write_credentials(self._url, self._db, self._login, self._password)
+            return OdooExecutionScope("explicit", config)
+        return resolve_odoo_connection("default")
 
     # ============================================================================
     # Agentic Loop Implementation
@@ -192,6 +188,7 @@ class KatibAgent(BaseAgent):
         action_type = action_request.get("action_type") or action_request.get("type")
         
         # استخراج البيانات الأساسية
+        scope = self._planning_scope()
         perception = {
             "operation_type": action_type,
             "model": action_request.get("model", "hr.employee"),
@@ -199,6 +196,7 @@ class KatibAgent(BaseAgent):
             "values": action_request.get("values", {}),
             "context": action_request.get("context", {}),
             "raw_request": action_request,
+            "connection_identity": scope.target_identity,
             "operation_id": op_id,
         }
         
@@ -209,7 +207,8 @@ class KatibAgent(BaseAgent):
         perception["impact_analysis"] = self._analyze_impact(action_type, perception["record_id"])
         
         # التحقق من الأهلية
-        perception["eligibility"] = self._check_eligibility(perception)
+        with use_odoo_scope(scope):
+            perception["eligibility"] = self._check_eligibility(perception)
         
         logger.info(f"✅ Perception complete: {perception['eligibility']['status']}")
 
@@ -260,8 +259,11 @@ class KatibAgent(BaseAgent):
         # بناء خطة التنفيذ
         plan = {
             "operation_type": perception["operation_type"],
+            "model": perception["model"],
+            "record_id": perception["record_id"],
             "values": perception["values"],
             "steps": [],
+            "connection_identity": perception.get("connection_identity"),
             "rollback_strategy": RollbackStrategy.NONE,
             "risks": [],
             "safeguards": [],
@@ -339,6 +341,10 @@ class KatibAgent(BaseAgent):
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
+        if not plan["is_eligible"]:
+            result["errors"].append(plan["rejection_reason"] or "عملية مرفوضة - غير مؤهلة")
+            return result
+
         # استدعاء ذكاء كاتب اللغوي لصياغة الخطابات والمراسلات الرسمية
         operation = str(plan.get("operation_type", "")).lower()
         if operation in ("warning", "letter", "disciplinary", "contract_amendment"):
@@ -359,34 +365,42 @@ class KatibAgent(BaseAgent):
                 result["errors"].append("تعذّر الحصول على مسودة من النموذج.")
             return result
         
+        from execution_control import ExecutionStopped
+        from katib_service import KatibSecurityError, KatibService
+
         try:
-            # فحص الأهلية
-            if not plan["is_eligible"]:
-                result["success"] = False
-                result["errors"].append(plan["rejection_reason"] or "عملية مرفوضة - غير مؤهلة")
-                return result
-            
-            # التنفيذ الفعلي للعمليات المؤهلة
-            result = self._execute_write_operation(plan, result)
-        
-        except Exception as exc:
-            logger.error(f"❌ Execution failed: {exc}")
-            result["success"] = False
+            if plan.get("steps") != self._build_execution_steps(plan):
+                raise KatibSecurityError("تغيرت خطوات المعاينة. أعد إنشاء الخطة.")
+            identity = plan.get("connection_identity")
+            scope = require_odoo_target(identity, self._planning_scope() if identity else None)
+            with use_odoo_scope(scope):
+                writer = KatibService(gateway=self._gateway, delete_gateway=self._delete_gateway)
+                if writer._gateway is None:
+                    writer._get_gateway = self._get_gateway
+                if writer._delete_gateway is None:
+                    writer._get_delete_gateway = self._get_delete_gateway
+                response = writer.execute_approved_action({
+                    "plan_id": plan.get("approval_plan_id"),
+                    "action_type": operation,
+                    "model": plan.get("model"),
+                    "record_id": plan.get("record_id"),
+                    "values": plan.get("values"),
+                    "connection_identity": identity,
+                })
+            result["success"] = response.get("ok") is True
+            result["record_id"] = response.get("record_id")
+            result["execution_status"] = response["execution_status"]
+            for key in ("readback_verified", "verification_status", "write_acknowledged"):
+                if key in response:
+                    result[key] = response[key]
+            result["errors"] = response.get("errors", [])
+        except ExecutionStopped:
+            raise
+        except (KatibSecurityError, OdooConnectionScopeError) as exc:
             result["errors"].append(str(exc))
-            
-            # محاولة Rollback
-            if plan["rollback_strategy"] != RollbackStrategy.NONE:
-                try:
-                    self._perform_rollback(plan["rollback_strategy"], result)
-                    result["rollback_performed"] = True
-                except Exception as rollback_exc:
-                    logger.error(f"❌ Rollback failed: {rollback_exc}")
-                    result["rollback_error"] = str(rollback_exc)
-        
-        finally:
-            # توثيق العملية في Audit Log
-            self._log_audit_record(plan, result)
-        
+            result["execution_status"] = "failed"
+        self._log_audit_record(plan, result)
+
         logger.info(f"✅ Execution complete: success={result['success']}")
 
         if op_id:
@@ -397,7 +411,7 @@ class KatibAgent(BaseAgent):
                     "Katib (Write)",
                     "execute",
                     decision=f"Success: {result['success']}",
-                    status="success" if result["success"] else "failed"
+                    status=result["execution_status"]
                 )
             except Exception:
                 pass
@@ -811,6 +825,9 @@ class KatibAgent(BaseAgent):
                 "is_eligible": plan.get("is_eligible", False),  # P5-S15: بدل decision
                 "rejection_reason": plan.get("rejection_reason"),  # P5-S15: سبب الرفض إن وُجد
                 "success": result["success"],
+                "execution_status": result.get("execution_status"),
+                "readback_verified": result.get("readback_verified"),
+                "verification_status": result.get("verification_status"),
                 "record_id": result.get("record_id"),
                 "executed_steps": result["executed_steps"],
                 "errors": result.get("errors", []),
@@ -824,7 +841,8 @@ class KatibAgent(BaseAgent):
                 log_file = AUDIT_LOG_FILE
             
             with open(log_file, "a", encoding="utf-8") as f:
-                f.write(json.dumps(audit_record, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(audit_record), ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
             
@@ -866,11 +884,18 @@ class KatibAgent(BaseAgent):
         """
         logger.info(f"🎯 Executing approved action: {action.get('action_type')}")
         
-        # الدورة الذكية الكاملة
-        perception = self.perceive(action)
-        plan = self.plan(perception)
-        result = self.execute(plan)
-        reflection = self.reflect(perception, plan, result)
+        try:
+            identity = action.get("connection_identity")
+            scope = require_odoo_target(identity, self._planning_scope() if identity else None)
+        except OdooConnectionScopeError as exc:
+            return {"ok": False, "action": action.get("action_type"), "errors": [str(exc)]}
+
+        with use_odoo_scope(scope):
+            perception = self.perceive(action)
+            plan = self.plan(perception)
+            plan["approval_plan_id"] = action.get("plan_id")
+            result = self.execute(plan)
+            reflection = self.reflect(perception, plan, result)
         
         # تنسيق النتيجة للتوافق مع الواجهة القديمة
         return {

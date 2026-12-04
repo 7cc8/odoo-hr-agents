@@ -46,20 +46,26 @@ def test_llm_base_url_127_allowed():
         pass
 
 
-def test_llm_base_url_remote_blocked():
-    """عنوان خارجي يُرفض بدون LLM_ALLOW_REMOTE=1"""
-    os.environ["LLM_BASE_URL"] = "http://example.com:11434/v1"
-    os.environ["LLM_MODEL"] = "llama3.2"
-    os.environ.pop("LLM_ALLOW_REMOTE", None)
-    
+def test_llm_base_url_remote_blocked(monkeypatch, tmp_path):
+    """Manual local mode never sends a request to an unapproved remote host."""
+    import json
+    from unittest.mock import Mock
+
+    import llm_config_manager
+
+    config_path = tmp_path / "llm.json"
+    config_path.write_text(json.dumps({
+        "mode": "manual", "active_provider": "local",
+        "local": {"base_url": "http://example.com:11434/v1"},
+    }), encoding="utf-8")
+    monkeypatch.setattr(llm_config_manager, "CONFIG_PATH", config_path)
+    monkeypatch.delenv("LLM_ALLOW_REMOTE", raising=False)
+    transport = Mock(side_effect=AssertionError("Unexpected LLM request"))
+    monkeypatch.setattr("urllib.request.urlopen", transport)
+
     svc = SerajLLMService(api_key="test-key")
-    
-    with pytest.raises(ValueError) as exc_info:
-        svc._call_llm("qwen2.5:7b", [{"role": "user", "content": "test"}])
-    
-    assert "خادم خارجي" in str(exc_info.value)
-    assert "example.com" in str(exc_info.value)
-    assert "LLM_ALLOW_REMOTE=1" in str(exc_info.value)
+    assert svc._call_llm("qwen2.5:7b", [{"role": "user", "content": "test"}]) is None
+    transport.assert_not_called()
 
 
 def test_llm_base_url_remote_allowed_with_flag():

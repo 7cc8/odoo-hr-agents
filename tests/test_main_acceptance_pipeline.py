@@ -18,11 +18,23 @@ except Exception:
 
 class TestMainAcceptancePipeline(unittest.TestCase):
     def setUp(self):
-        self.client = TestClient(app)
-        self.events_service = get_events_service()
         self.auth_headers = {"X-API-Key": "unit-test-write-token"}
+        self.client = TestClient(app, headers=self.auth_headers)
+        self.events_service = get_events_service()
 
     def test_complete_main_acceptance_workflow(self):
+        import json
+        from tests.conftest import signed_audit_fixture
+
+        _, binding, _ = signed_audit_fixture(self.client)
+        from sijil_audit_service import LOGS_DIR
+
+        ledger = LOGS_DIR / "deletion_audit_log.jsonl"
+        with ledger.open("a", encoding="utf-8") as handle:
+            handle.write("\n" + json.dumps({**binding, "plan_id": "synthetic-release-review",
+                "record_id": 751, "action": "archive", "status": "success",
+                "timestamp": "2026-11-28T00:00:00Z", "readback_verified": True}) + "\n")
+
         # Step 0: Ensure an active/completed operation exists in the system
         res_recent = self.client.get("/api/sijil/recent?limit=5", headers=self.auth_headers)
         self.assertEqual(res_recent.status_code, 200)

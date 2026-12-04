@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import xmlrpc.client
+from odoo_write_gateway import require_created_record_id
+from execution_control import controlled_rpc_proxy, external_call
 from typing import Any, Dict, List, Optional
 
 from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
@@ -30,8 +31,8 @@ class OdooLeaveWriteGateway:
         self.db = db
         self.login = login
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
         self.uid = self._common.authenticate(self.db, login, password, {})
         if not self.uid:
             raise LeaveWriteGatewayError("فشل مصادقة بوابة كتابة الإجازات في أودو.")
@@ -51,8 +52,9 @@ class OdooLeaveWriteGateway:
         if method not in _ALLOWED_METHODS:
             raise LeaveWriteGatewayError(f"الإجراء '{method}' غير مصرح به عبر بوابة كتابة الإجازات.")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method,
+            args, kwargs or {}, write=method not in {"read", "search_read"},
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -83,9 +85,7 @@ class OdooLeaveWriteGateway:
             kwargs["context"] = context
 
         created_id = self._call(LEAVE_MODEL, "create", [values], kwargs)
-        if isinstance(created_id, list):
-            raise LeaveWriteGatewayError("أرجعت أودو قائمة بدلاً من معرّف سجل منفرد.")
-        return int(created_id)
+        return require_created_record_id(created_id)
 
     def read_leave(
         self, leave_id: int, fields: List[str], context: Optional[Dict[str, Any]] = None

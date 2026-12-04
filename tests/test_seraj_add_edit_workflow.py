@@ -138,6 +138,7 @@ class TestSerajAddEditWorkflow(unittest.TestCase):
             "ok": True,
             "action": "create",
             "employee_id": 99,
+            "readback_verified": True,
         }
 
         confirm_resp = self.seraj.chat_turn("اعتمد", chat_id=self.chat_id)

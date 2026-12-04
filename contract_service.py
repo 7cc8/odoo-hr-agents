@@ -19,6 +19,9 @@
 
 from __future__ import annotations
 
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+from execution_control import execution_scope
+
 import os
 import json
 import uuid
@@ -26,7 +29,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_contract_write_gateway import OdooContractWriteGateway
 from eos_service import detect_employee_nationality
 
@@ -114,9 +119,10 @@ class ContractExecutionResult:
     employee_name: str
     total_package: float
     net_estimated_salary: float
-    readback_verified: bool
+    readback_verified: bool | None
     message_ar: str
     audit_logged: bool
+    execution_status: str | None = None
 
 
 class ContractService:
@@ -360,6 +366,7 @@ class ContractService:
 
         if is_valid:
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
                 "employee_id": employee_id,
                 "employee_name": emp_name,
                 "basic_wage": float(basic_wage),
@@ -410,6 +417,7 @@ class ContractService:
             can_proceed=is_valid,
         )
 
+    @execution_scope()
     def apply_contract(
         self,
         approval_token: str,
@@ -444,7 +452,7 @@ class ContractService:
                 audit_logged=False,
             )
 
-        pending = self._pending_approvals.pop(approval_token, None)
+        pending = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo)
         if not pending:
             return ContractExecutionResult(
                 success=False,
@@ -461,67 +469,67 @@ class ContractService:
         emp_id = pending["employee_id"]
         emp_name = pending["employee_name"]
 
-        try:
-            cid = self.write_gateway.update_or_create_contract(
+        expected = {
+            "employee_id": emp_id,
+            "wage": float(pending["basic_wage"]),
+            "is_saudi": pending["is_saudi"],
+            "l10n_sa_housing_allowance": float(pending.get("housing_allowance", 0.0)),
+            "l10n_sa_transportation_allowance": float(pending.get("transportation_allowance", 0.0)),
+            "l10n_sa_other_allowances": float(pending.get("other_allowances", 0.0)),
+            "date_start": pending.get("date_start") or date.today().isoformat(),
+            "gosi_deduction": pending.get("gosi_deduction", True),
+        }
+        expected.update({key: pending[key] for key in ("date_end", "trial_date_end", "contract_type_id")
+                         if pending.get(key)})
+
+        cid, evidence, _ = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.update_or_create_contract(
                 employee_id=emp_id,
                 wage=pending["basic_wage"],
                 is_saudi=pending["is_saudi"],
                 housing_allowance=pending.get("housing_allowance", 0.0),
                 transportation_allowance=pending.get("transportation_allowance", 0.0),
                 other_allowances=pending.get("other_allowances", 0.0),
-                date_start=pending.get("date_start"),
+                date_start=expected["date_start"],
                 date_end=pending.get("date_end"),
                 trial_date_end=pending.get("trial_date_end"),
                 contract_type_id=pending.get("contract_type_id"),
                 gosi_deduction=pending.get("gosi_deduction", True),
-            )
+            ),
+            self.write_gateway.read_contract, expected,
+        )
 
-            # التحقق المستقل بعد الكتابة (Readback Verification)
-            read_back = self.write_gateway.read_contract(cid)
-            readback_ok = bool(read_back and read_back.get("id") == cid)
+        audit_entry = {
+            "event": "contract_updated",
+            "contract_id": cid,
+            "employee_id": emp_id,
+            "is_saudi": pending["is_saudi"],
+            **evidence,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        audit_logged = self._write_audit_log(audit_entry)
 
-            audit_entry = {
-                "event": "contract_updated",
-                "contract_id": cid,
-                "employee_id": emp_id,
-                "employee_name": emp_name,
-                "is_saudi": pending["is_saudi"],
-                "basic_wage": pending["basic_wage"],
-                "total_package": pending["total_package"],
-                "readback_verified": readback_ok,
-                "approval_token": approval_token,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-            self._write_audit_log(audit_entry)
+        return ContractExecutionResult(
+            success=evidence["readback_verified"] is True,
+            contract_id=cid,
+            employee_id=emp_id,
+            employee_name=emp_name,
+            total_package=pending["total_package"],
+            net_estimated_salary=pending["net_estimated_salary"],
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم اعتماد وتحديث عقد الموظف '{emp_name}' بنجاح في Odoo برقم السجل #{cid}."),
+            audit_logged=audit_logged,
+        )
 
-            return ContractExecutionResult(
-                success=True,
-                contract_id=cid,
-                employee_id=emp_id,
-                employee_name=emp_name,
-                total_package=pending["total_package"],
-                net_estimated_salary=pending["net_estimated_salary"],
-                readback_verified=readback_ok,
-                message_ar=f"تم اعتماد وتحديث عقد الموظف '{emp_name}' بنجاح في Odoo برقم السجل #{cid}.",
-                audit_logged=True,
-            )
-        except Exception as exc:
-            return ContractExecutionResult(
-                success=False,
-                contract_id=None,
-                employee_id=emp_id,
-                employee_name=emp_name,
-                total_package=pending.get("total_package", 0.0),
-                net_estimated_salary=pending.get("net_estimated_salary", 0.0),
-                readback_verified=False,
-                message_ar=f"فشل تحديث العقد في Odoo: {exc}",
-                audit_logged=False,
-            )
-
-    def _write_audit_log(self, entry: Dict[str, Any]) -> None:
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
         try:
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+
+                entry = {**entry, **scoped_specialist_audit_metadata(self.readonly_repo)}
+                f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
+            return True
         except Exception:
-            pass
+            return False

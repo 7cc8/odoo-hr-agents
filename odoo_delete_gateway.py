@@ -58,9 +58,11 @@ class OdooDeleteGateway:
         self.db = db
         self.login = login
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
-        self.uid = self._common.authenticate(self.db, login, password, {})
+        from execution_control import controlled_rpc_proxy, external_call
+
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self.uid = external_call(self._common.authenticate, self.db, login, password, {})
         if not self.uid:
             raise DeleteGatewayError("فشل تسجيل الدخول والمصادقة لبوابة الحذف المعزولة.")
 
@@ -87,15 +89,23 @@ class OdooDeleteGateway:
 
         self._check_environment(self.db)
 
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        options = {"context": {"allowed_company_ids": [scope.company_id]}} if scope and scope.company_id is not None else {}
+        from execution_control import external_call
+
         try:
-            result = self._models.execute_kw(
+            result = external_call(
+                self._models.execute_kw,
                 self.db,
                 self.uid,
                 self._password,
                 model,
                 "unlink",
                 [[record_id]],
-                {},
+                options,
+                write=True,
             )
             if result is not True:
                 raise DeleteGatewayError(
@@ -104,12 +114,7 @@ class OdooDeleteGateway:
             return True
         except xmlrpc.client.Fault as fault:
             # اعتراض استثناءات Odoo المرجعية (UserError, ValidationError, foreign key constraint)
-            logger.warning("Odoo XML-RPC fault on unlink(%s, %s): %s", model, record_id, fault.faultString)
+            logger.warning("Odoo rejected unlink(%s, %s), fault code %s", model, record_id, fault.faultCode)
             raise DeleteGatewayOdooRejectionError(
-                f"رفض خادم Odoo الحذف: {fault.faultString}"
+                "رفض خادم Odoo طلب الحذف."
             ) from fault
-        except Exception as exc:
-            if isinstance(exc, (DeleteGatewayError, DeleteGatewayOdooRejectionError)):
-                raise
-            logger.error("Unexpected error on unlink(%s, %s): %s", model, record_id, exc)
-            raise DeleteGatewayOdooRejectionError(f"رفض Odoo العملية بسبب: {exc}") from exc

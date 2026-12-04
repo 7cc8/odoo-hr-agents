@@ -94,3 +94,120 @@ def isolate_test_logs():
         temp_dir.cleanup()
     except Exception:
         pass
+
+
+@pytest.fixture
+def schema_rpc(monkeypatch):
+    import execution_control
+    import odoo_readonly_repository
+    from tests.test_schema_pinned_approvals import ApprovalRpc
+
+    rpc = ApprovalRpc()
+    for module in (execution_control, odoo_readonly_repository):
+        monkeypatch.setattr(module, "controlled_rpc_proxy", lambda *args, **kwargs: rpc)
+    return rpc
+
+
+@pytest.fixture
+def excel_upload_repository(monkeypatch, tmp_path):
+    """Supply synthetic Odoo references while exercising the real workbook pipeline."""
+    from unittest.mock import Mock
+
+    import dry_run_report
+    import odoo_config_manager
+    from odoo_readonly_repository import OdooReadonlyRepository
+
+    monkeypatch.setattr(odoo_config_manager, "CONFIG_FILE", tmp_path / "odoo.json")
+    for variable in ("ODOO_URL", "ODOO_DB", "ODOO_USER", "ODOO_USERNAME", "ODOO_API_KEY", "ODOO_PASSWORD"):
+        monkeypatch.delenv(variable, raising=False)
+
+    name = "شركة النخبة الذكية للتقنية"
+    company = {"id": 15, "name": name, "active": True}
+    company_ref = [15, name]
+    departments = [
+        {"id": index, "name": label, "complete_name": label, "company_id": company_ref, "active": True}
+        for index, label in enumerate(("الموارد البشرية", "المالية والمحاسبة"), 1)
+    ]
+    jobs = [
+        {"id": index, "name": label, "company_id": company_ref, "active": True}
+        for index, label in enumerate(("مدير الموارد", "أخصائي توظيف", "مسؤول محاسبة"), 1)
+    ]
+    repository = Mock(spec=OdooReadonlyRepository)
+    repository.get_session_info.return_value = {"odoo_url": "https://odoo.invalid", "odoo_db": "fixture", "uid": 1}
+    repository.get_live_reference_snapshot.return_value = {
+        "companies": [company], "departments": departments, "jobs": jobs,
+    }
+    repository.get_default_company.return_value = company
+    repository.get_employees.return_value = [
+        {"id": 42, "name": "عبدالله بن محمد الغامدي", "identification_id": "1088776655",
+         "company_id": company_ref, "active": True},
+    ]
+    repository.get_company_ids.return_value = [15]
+    repository._execute_kw.return_value = []
+    repository._base_context.return_value = {}
+    repository.search_employee_email_candidates.return_value = []
+    repository.get_leave_types.return_value = []
+    repository.get_recruitment_stages.return_value = []
+    monkeypatch.setattr(dry_run_report, "OdooReadonlyRepository", Mock(return_value=repository))
+    return repository
+
+
+@pytest.fixture
+def offline_cockpit_odoo(monkeypatch, schema_rpc, tmp_path):
+    """Use the real scope and schema checks against synthetic XML-RPC."""
+    import odoo_config_manager
+
+    config_path = tmp_path / "odoo.json"
+    config_path.write_text(
+        '{"url":"https://odoo.invalid","db":"fixture","username":"fixture","api_key":"fixture"}',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(odoo_config_manager, "CONFIG_FILE", config_path)
+    schema_rpc.companies[21] = 15
+    schema_rpc.membership[21] = [15]
+    return schema_rpc
+
+
+@pytest.fixture
+def offline_new_employee(offline_cockpit_odoo):
+    offline_cockpit_odoo.overrides["hr.employee", "search_read"] = []
+
+
+def signed_audit_fixture(client=None, *, scope=None):
+    """Issue a synthetic signed browser binding with the real cookie contract."""
+    from hashlib import sha256
+    from secrets import token_urlsafe
+    from time import time
+
+    from starlette.requests import Request
+    from api.common import _SESSION_COOKIE, _browser_signature, _configured_operator_token
+    from odoo_config_manager import resolve_odoo_connection
+
+    scope = scope or resolve_odoo_connection("default")
+    cookie = client.cookies.get(_SESSION_COOKIE) if client is not None else None
+    if not cookie:
+        payload = f"{token_urlsafe(32)}.{int(time()) + 60}"
+        cookie = f"{payload}.{_browser_signature(payload)}"
+    token = _configured_operator_token()
+    binding = {
+        "session_owner": "web:" + sha256(cookie.encode()).hexdigest(),
+        "session_target": scope.target_identity,
+        "connection_id": scope.connection_id,
+        "company_id": scope.company_id,
+    }
+    if client is not None:
+        client.headers["X-API-Key"] = token
+        client.cookies.set(_SESSION_COOKIE, cookie)
+    request = Request({"type": "http", "headers": [
+        (b"x-api-key", token.encode()), (b"cookie", f"{_SESSION_COOKIE}={cookie}".encode()),
+    ]})
+    return request, binding, scope
+
+
+def start_owned_audit_fixture(events, client, **kwargs):
+    from odoo_config_manager import use_odoo_scope
+    from seraj_session_manager import use_session_owner
+
+    _, binding, scope = signed_audit_fixture(client)
+    with use_session_owner(binding["session_owner"]), use_odoo_scope(scope):
+        return events.start_operation(**kwargs)

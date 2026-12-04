@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
-from typing import Dict, Any
+from typing import Any, Dict, List, Tuple
 from zipfile import ZipFile
 
 from openpyxl import load_workbook
@@ -227,6 +227,15 @@ def _xlsx_has_formulas_or_merged_or_hidden(path: Path):
     return sorted(set(warnings))
 
 
+def check_xlsx_size(size: int) -> None:
+    if size > MAX_FILE_SIZE_BYTES:
+        raise ParserError("file_too_large")
+
+
+def xlsx_size_limit_message() -> str:
+    return f"حجم الملف يتجاوز الحد الأقصى المسموح به ({MAX_FILE_SIZE_BYTES} بايت)."
+
+
 def parse_xlsx(file_path: str) -> Dict[str, Any]:
     path = Path(file_path)
     if path.suffix.lower() != ".xlsx":
@@ -234,8 +243,7 @@ def parse_xlsx(file_path: str) -> Dict[str, Any]:
     if not path.exists():
         raise ParserError("file_not_found")
     size = path.stat().st_size
-    if size > MAX_FILE_SIZE_BYTES:
-        raise ParserError("file_too_large")
+    check_xlsx_size(size)
 
     source_hash = sha256_bytes(path.read_bytes())
     run_id = make_run_id(source_hash)

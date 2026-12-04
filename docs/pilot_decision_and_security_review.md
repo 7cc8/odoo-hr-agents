@@ -1,10 +1,11 @@
 # ملف المراجعة الأمنية وقرار الـ Pilot الرسمي
+
+> This is a historical Phase 6 decision record and sign-off template. Its verification claims and operating conditions apply to that phase. Use the runtime reference for current controls. See the [runtime reference](RUNTIME_ARCHITECTURE.md).
 ## نظام أتمتة إدخال الموظفين في Odoo (المرحلة 6)
 
-> **المستند**: وثيقة العرض التنفيذي والاعتماد الأمني لمشروع استيراد الموظفين  
-> **التاريخ**: أكتوبر 2026  
-> **المُعِدّ**: خالد (مدير المشروع)  
-> **المُوجَّه إليهم**: أصحاب القرار، مدير الموارد البشرية، ومسؤول الأمن والامتثال  
+> **المستند**: وثيقة العرض التنفيذي والاعتماد الأمني لمشروع استيراد الموظفين
+> **التاريخ**: أكتوبر 2026
+> **المُوجَّه إليهم**: أصحاب القرار، مدير الموارد البشرية، ومسؤول الأمن والامتثال
 
 ---
 

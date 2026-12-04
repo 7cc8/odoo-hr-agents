@@ -199,7 +199,8 @@ def log_telegram_audit(
             "details": details or {},
         }
         with open(TG_AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            from agent_events_service import mask_audit_secrets
+            f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -298,7 +299,7 @@ class TelegramBotClient:
         payload = {"callback_query_id": callback_query_id, "text": text, "show_alert": show_alert}
         return self._post("answerCallbackQuery", payload)
 
-    def download_file(self, file_id: str, destination_path: Path) -> bool:
+    def download_file(self, file_id: str, destination_path: Path, *, max_bytes: int | None = None) -> bool:
         res = self._post("getFile", {"file_id": file_id})
         if not res.get("ok"):
             return False
@@ -306,9 +307,14 @@ class TelegramBotClient:
         download_url = f"https://api.telegram.org/file/bot{self.token}/{file_path_str}"
         try:
             resp_ctx = urllib.request.urlopen(download_url, timeout=30.0, context=_DEFAULT_SSL_CONTEXT)
-            with resp_ctx as src, open(destination_path, "wb") as dst:
-                dst.write(src.read())
+            with resp_ctx as src:
+                content = src.read() if max_bytes is None else src.read(max_bytes + 1)
+            if max_bytes is not None and len(content) > max_bytes:
+                raise OverflowError("Telegram document exceeds the download limit.")
+            destination_path.write_bytes(content)
             return True
+        except OverflowError:
+            raise
         except Exception:
             return False
 
@@ -321,7 +327,10 @@ class TelegramBotClient:
         """Sends an Excel or PDF document directly to Telegram chat."""
         try:
             import httpx
-            mime_type = "application/pdf" if str(file_path).endswith(".pdf") else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            mime_type = {
+                ".pdf": "application/pdf",
+                ".html": "text/html",
+            }.get(file_path.suffix.lower(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
             with open(file_path, "rb") as f:
                 resp = httpx.post(
                     f"{self.base_url}/sendDocument",

@@ -3,6 +3,7 @@
 
 import os
 import unittest
+import pytest
 from pathlib import Path
 from fastapi.testclient import TestClient
 from openpyxl import Workbook
@@ -11,6 +12,7 @@ from web_service import app
 from agent_events_service import get_events_service
 
 
+@pytest.mark.usefixtures("excel_upload_repository")
 class TestExcelDryRunWorkflow(unittest.TestCase):
     API_HEADERS = {"X-API-Key": "test-secret"}
 

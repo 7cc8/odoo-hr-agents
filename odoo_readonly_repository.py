@@ -4,6 +4,7 @@ import time
 import xmlrpc.client
 from threading import Lock
 from functools import cached_property
+from execution_control import ExecutionStopped, controlled_rpc_proxy, external_call
 from typing import Any, Dict, List, Optional
 
 try:
@@ -15,6 +16,10 @@ except ImportError:
 
 class OdooReadonlyRepositoryError(Exception):
     pass
+
+
+class OdooReadonlyAuthenticationError(OdooReadonlyRepositoryError, PermissionError):
+    """Odoo rejected the repository credentials."""
 
 
 class OdooReadonlyRepository:
@@ -33,8 +38,18 @@ class OdooReadonlyRepository:
     def __init__(self, url=None, db=None, username=None, api_key=None, timeout=30, password=None):
         active_cfg: Dict[str, str] = {}
         try:
-            from odoo_config_manager import get_active_odoo_config
-            active_cfg = get_active_odoo_config()
+            from odoo_config_manager import current_odoo_scope, get_active_odoo_config
+
+            scope = current_odoo_scope()
+            if scope is None:
+                active_cfg = get_active_odoo_config()
+            else:
+                active_cfg = scope.require_credentials()
+                supplied = {"url": url.rstrip("/") if url else None,
+                            "db": db, "username": username, "api_key": api_key or password}
+                if any(value and value != active_cfg[key] for key, value in supplied.items()):
+                    raise OdooReadonlyRepositoryError("المستودع المطلوب لا يطابق اتصال العملية.")
+                self._connection_id = scope.connection_id
         except ImportError:
             pass
 
@@ -58,24 +73,34 @@ class OdooReadonlyRepository:
         self._companies_cache: Optional[List[Dict[str, Any]]] = None
 
     @property
+    def approval_connection_identity(self) -> str:
+        """Identify the destination of an approval without persisting credentials."""
+        from odoo_config_manager import OdooExecutionScope
+
+        return OdooExecutionScope(getattr(self, "_connection_id", "default"), {
+            "url": self.url, "db": self.db, "username": self.username,
+        }).identity
+
+
+    @property
     def uid(self) -> int:
         if self._uid is None:
             raise OdooReadonlyRepositoryError("Not authenticated yet")
         return self._uid
 
     def connect(self) -> None:
-        common = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        uid = common.authenticate(self.db, self.username, self.api_key, {})
+        common = controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        uid = external_call(common.authenticate, self.db, self.username, self.api_key, {})
         if not uid:
-            raise OdooReadonlyRepositoryError("Authentication failed")
+            raise OdooReadonlyAuthenticationError("Authentication failed")
         self._common = common
-        self._models = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self._models = controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
         self._uid = uid
 
     def version(self) -> Dict[str, Any]:
         if self._server_version_cache is None:
-            common = xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-            self._server_version_cache = common.version()
+            common = controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+            self._server_version_cache = external_call(common.version)
         return self._server_version_cache
 
     def _ensure_connected(self) -> None:
@@ -86,7 +111,7 @@ class OdooReadonlyRepository:
         # ServerProxy reuses one HTTP connection, which cannot serve overlapping calls.
         with self._rpc_lock:
             self._ensure_connected()
-            return self._models.execute_kw(self.db, self.uid, self.api_key, model, method, args, kwargs or {})
+            return external_call(self._models.execute_kw, self.db, self.uid, self.api_key, model, method, args, kwargs or {})
 
     def count_pending_disciplinary_actions(self) -> Optional[int]:
         try:
@@ -149,7 +174,7 @@ class OdooReadonlyRepository:
              "context": self._base_context(), "order": "company_id, name, id"},
         )
 
-    def search_employee_candidates(self, query: str, limit: int = 20) -> List[Dict[str, Any]]:
+    def search_employee_candidates(self, query: str, limit: int = 20, *, company_id: Optional[int] = None) -> List[Dict[str, Any]]:
         """
         Searches employees comprehensively by name, email, identification ID, or numeric ID
         with full support for Arabic spelling and phonetic variations (Alef, Taa Marbuta, Al- prefix).
@@ -159,6 +184,10 @@ class OdooReadonlyRepository:
             return []
 
         company_ids = self.get_company_ids()
+        if company_id is not None:
+            if company_id not in company_ids:
+                raise OdooReadonlyRepositoryError("المنشأة المختارة غير متاحة.")
+            company_ids = [company_id]
 
         # Direct numeric ID lookup
         if q.isdigit():
@@ -321,9 +350,16 @@ class OdooReadonlyRepository:
         employee_id: int,
         date_from: Optional[str] = None,
         date_to: Optional[str] = None,
-        limit: int = 50
+        limit: int = 50,
+        *, company_id: Optional[int] = None
     ) -> List[Dict[str, Any]]:
         domain: List[Any] = [["employee_name", "=", employee_id]]
+        context = self._base_context()
+        if company_id is not None:
+            if company_id not in self.get_company_ids():
+                raise OdooReadonlyRepositoryError("المنشأة المختارة غير متاحة.")
+            domain.append(["employee_name.company_id", "=", company_id])
+            context["allowed_company_ids"] = [company_id]
         if date_from:
             domain.append(["discipline_date", ">=", date_from])
         if date_to:
@@ -338,7 +374,7 @@ class OdooReadonlyRepository:
                     "discipline_reason", "category_type", "number_of_days", "amount",
                     "occurrence", "state", "action_type_id", "explanation", "manager_response"
                 ],
-                "context": self._base_context(),
+                "context": context,
                 "limit": limit,
                 "order": "discipline_date desc, id desc"
             }
@@ -361,14 +397,19 @@ class OdooReadonlyRepository:
         )
         return rows[0] if rows else None
 
-    def get_discipline_categories(self) -> List[Dict[str, Any]]:
+    def get_discipline_categories(self, company_id: Optional[int] = None) -> List[Dict[str, Any]]:
+        context = self._base_context()
+        if company_id is not None:
+            if company_id not in self.get_company_ids():
+                raise OdooReadonlyRepositoryError("المنشأة المختارة غير متاحة.")
+            context["allowed_company_ids"] = [company_id]
         return self._execute_kw(
             "discipline.category",
             "search_read",
             [[]],
             {
                 "fields": ["id", "code", "name"],
-                "context": self._base_context(),
+                "context": context,
                 "order": "id asc"
             }
         )
@@ -683,6 +724,8 @@ class OdooReadonlyRepository:
                     "order": "date_start desc, id desc"
                 }
             )
+        except ExecutionStopped:
+            raise
         except Exception:
             return []
 
@@ -705,6 +748,8 @@ class OdooReadonlyRepository:
                 }
             )
             return rows[0] if rows else None
+        except ExecutionStopped:
+            raise
         except Exception:
             return None
 
@@ -913,6 +958,8 @@ class OdooReadonlyRepository:
                     "limit": limit
                 }
             )
+        except ExecutionStopped:
+            raise
         except Exception:
             return []
 
@@ -1110,49 +1157,94 @@ class OdooReadonlyRepository:
             return []
 
 
+def _approval_company_id(repository) -> Optional[int]:
+    from odoo_config_manager import current_odoo_scope
+
+    scope = current_odoo_scope()
+    if scope is not None and type(scope.company_id) is int:
+        return scope.company_id
+    cid = getattr(repository, "company_id", None)
+    return cid if type(cid) is int else None
+
+
+def approval_connection_identity(repository) -> Optional[str]:
+    """Return the repository's destination for preview binding."""
+    identity = getattr(repository, "approval_connection_identity", None)
+    return identity if isinstance(identity, str) else None
+
+
+def approval_binding(repository):
+    from seraj_session_manager import current_session_owner
+
+    return {
+        "_connection_identity": approval_connection_identity(repository),
+        "_company_id": _approval_company_id(repository),
+        "_owner": current_session_owner(), "_expires_at": time.time() + 300,
+    }
+
+
+_UNSPECIFIED_APPROVAL_STATE = object()
+_APPROVAL_TAKE_LOCK = Lock()
+
+
+def take_connection_approval(approvals, token, repository, *, expected_state=_UNSPECIFIED_APPROVAL_STATE):
+    """Consume only an unchanged preview bound to the current actor and destination."""
+    from execution_control import check_execution
+    from seraj_session_manager import current_session_owner
+
+    with _APPROVAL_TAKE_LOCK:
+        check_execution()
+        payload = approvals.get(token)
+        if (payload is None or payload.get("_connection_identity") != approval_connection_identity(repository)
+                or payload.get("_company_id") != _approval_company_id(repository)
+                or payload.get("_owner") != current_session_owner()
+                or time.time() >= payload.get("_expires_at", 0)
+                or (expected_state is not _UNSPECIFIED_APPROVAL_STATE and (
+                    not isinstance(expected_state, str) or payload.get("_state") != expected_state
+                ))):
+            return None
+        return approvals.pop(token, None)
+
+
+
 _shared_repo_instance: Optional[OdooReadonlyRepository] = None
 _shared_repo_cfg_key: Optional[str] = None
 _shared_repo_last_used: float = 0.0
+_shared_repo_lock = Lock()
 
 
 def get_shared_readonly_repository(force_refresh: bool = False) -> OdooReadonlyRepository:
     """Returns a shared, pooled OdooReadonlyRepository instance to avoid re-authenticating on every request."""
     global _shared_repo_instance, _shared_repo_cfg_key, _shared_repo_last_used
 
-    active_cfg: Dict[str, str] = {}
-    try:
-        from odoo_config_manager import get_active_odoo_config
-        active_cfg = get_active_odoo_config()
-    except Exception:
-        pass
+    from odoo_config_manager import resolve_odoo_connection
 
-    url = (active_cfg.get("url") or os.environ.get("ODOO_URL", "")).rstrip("/")
-    db = active_cfg.get("db") or os.environ.get("ODOO_DB", "")
-    username = active_cfg.get("username") or os.environ.get("ODOO_USER") or os.environ.get("ODOO_USERNAME", "")
-    api_key = active_cfg.get("api_key") or os.environ.get("ODOO_API_KEY", "")
-    cfg_key = f"{url}:{db}:{username}:{api_key}"
-
-    now = time.time()
-    if (
-        force_refresh
-        or _shared_repo_instance is None
-        or _shared_repo_cfg_key != cfg_key
-        or (now - _shared_repo_last_used > 900)
-    ):
-        repo = OdooReadonlyRepository(url=url, db=db, username=username, api_key=api_key)
-        repo.connect()
-        _shared_repo_instance = repo
-        _shared_repo_cfg_key = cfg_key
-
-    _shared_repo_last_used = now
-    return _shared_repo_instance
+    with _shared_repo_lock:
+        scope = resolve_odoo_connection()
+        if not all(scope.config.get(key) for key in ("url", "db", "username", "api_key")):
+            raise OdooReadonlyRepositoryError("بيانات الاتصال بخادم Odoo غير مكتملة.")
+        now = time.monotonic()
+        if (
+            force_refresh
+            or _shared_repo_instance is None
+            or _shared_repo_cfg_key != scope.identity
+            or _shared_repo_instance.api_key != scope.config["api_key"]
+            or now - _shared_repo_last_used > 900
+        ):
+            repo = OdooReadonlyRepository(**scope.config)
+            repo.connect()
+            _shared_repo_instance = repo
+            _shared_repo_cfg_key = scope.identity
+        _shared_repo_last_used = now
+        return _shared_repo_instance
 
 
 def reset_shared_readonly_repository() -> None:
     """Invalidates the shared OdooReadonlyRepository cache."""
     global _shared_repo_instance, _shared_repo_cfg_key
-    _shared_repo_instance = None
-    _shared_repo_cfg_key = None
+    with _shared_repo_lock:
+        _shared_repo_instance = None
+        _shared_repo_cfg_key = None
 
 
 
@@ -1166,8 +1258,8 @@ def reset_shared_readonly_repository() -> None:
 class CompanyScopedReadonlyRepository(OdooReadonlyRepository):
     """Read Excel import references inside one accessible company."""
 
-    def __init__(self, company_id: int):
-        super().__init__()
+    def __init__(self, company_id: int, **connection):
+        super().__init__(**connection)
         self.company_id = company_id
 
     def get_accessible_companies(self) -> List[Dict[str, Any]]:

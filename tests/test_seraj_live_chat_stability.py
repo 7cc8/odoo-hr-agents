@@ -28,7 +28,7 @@ def test_cloud_retries_only_temporary_gateway_errors(seraj, monkeypatch, status,
     monkeypatch.setattr("agents.cost_auditor.CostAuditor.get_instance", Mock())
     response = io.BytesIO(b'{"choices":[{"message":{"content":"OK"}}]}')
     send = Mock(side_effect=[HTTPError(None, status, "", {}, None), response])
-    monkeypatch.setattr("urllib.request.urlopen", send)
+    monkeypatch.setattr("llm_config_manager._provider_opener.open", send)
 
     reply = service._call_llm("cloud-test", [{"role": "user", "content": "test"}])
 
@@ -169,3 +169,50 @@ def test_english_request_can_receive_english_reply(seraj, monkeypatch):
     session = service.session_manager.get_session("english")
     query = "Please describe your role."
     assert service._run_tool_calling_loop("test", [{"role": "user", "content": query}], session, query) == answer
+
+
+def test_salary_pronoun_requires_permission_and_reads_current_company(seraj, monkeypatch):
+    from fahas_service import FahasAgent
+    from odoo_config_manager import OdooExecutionScope, use_odoo_scope
+    from seraj_session_manager import use_session_owner
+
+    service, _ = seraj
+    repo = Mock()
+    repo.get_company_ids.return_value = [7]
+
+    def rpc(model, method, args, options=None):
+        if (model, method) == ("hr.employee", "search_read"):
+            assert ("id", "=", 71) in args[0]
+            assert ("company_id", "=", 7) in args[0]
+            assert options["context"]["allowed_company_ids"] == [7]
+            return [{"id": 71, "name": "موظف تجريبي"}]
+        if (model, method) == ("hr.contract", "fields_get"):
+            return {"employee_id": {}, "wage": {}, "state": {}}
+        if (model, method) == ("hr.contract", "search_read"):
+            assert args == [[("employee_id", "=", 71)]]
+            assert options["context"]["allowed_company_ids"] == [7]
+            return [{"wage": 8734, "state": "open"}]
+        raise AssertionError((model, method))
+
+    repo._execute_kw.side_effect = rpc
+    repo._models.execute_kw.side_effect = lambda db, uid, key, *args: rpc(*args)
+    fahas = FahasAgent()
+    monkeypatch.setattr(fahas, "get_repository", lambda _: repo)
+    service.fahas = fahas
+    scope = OdooExecutionScope("synthetic", {"db": "fixture"}, company_id=7)
+    with use_session_owner("web:synthetic"), use_odoo_scope(scope):
+        session = service.session_manager.get_session("salary-pronoun")
+        session.connection_id = scope.connection_id
+        session.connection_identity = scope.identity
+        session.company_id = 7
+        session.update_active_entities(employee_id=71, employee_name="موظف تجريبي")
+        args = {"chat_id": session.chat_id, "company_id": 7, "connection_id": scope.connection_id}
+        refused = service.chat_turn("كم راتبه", **args)
+        assert "رمز المشغّل" in refused and "8,734" not in refused
+        repo._execute_kw.assert_not_called()
+        repo._models.execute_kw.assert_not_called()
+        reply = service.chat_turn("كم راتبه", allow_contract_pay=True, **args)
+        assert "موظف تجريبي" in reply and "8,734.00" in reply
+        assert session.history[-1]["sensitive"] is True
+        assert repo._models.execute_kw.call_count == 1
+        assert repo._execute_kw.call_count == 2

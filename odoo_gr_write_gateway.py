@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import xmlrpc.client
+from execution_control import controlled_rpc_proxy, external_call
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
 
@@ -30,8 +30,8 @@ class OdooGRWriteGateway:
         self.db = db
         self.login = username
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
         self.uid = self._common.authenticate(self.db, username, password, {})
         if not self.uid:
             raise GRWriteGatewayError("فشل مصادقة بوابة المعاملات الحكومية في Odoo.")
@@ -51,8 +51,9 @@ class OdooGRWriteGateway:
         if method not in _ALLOWED_METHODS:
             raise GRWriteGatewayError(f"الإجراء '{method}' غير مصرح به عبر بوابة المعاملات الحكومية.")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method,
+            args, kwargs or {}, write=method not in {"read", "search_read"},
         )
 
     def get_session_info(self) -> Dict[str, Any]:

@@ -12,20 +12,16 @@
 """
 
 import os
-import json
 import pytest
 from datetime import date, timedelta
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from warning_service import (
     WarningService,
     WARNING_LEVELS,
-    WarningDryRunResult,
-    WarningApplyResult,
 )
 from odoo_warning_write_gateway import (
     OdooWarningWriteGateway,
-    WarningEnvironmentGuardError,
     WarningWriteGatewayError,
     WARNING_LETTER_MODEL,
 )
@@ -78,16 +74,31 @@ def mock_repo():
 @pytest.fixture
 def mock_gateway():
     gateway = MagicMock(spec=OdooWarningWriteGateway)
-    gateway.create_warning_letter.return_value = 9901
-    gateway.read_warning_letter.return_value = {
-        "id": 9901,
-        "name": "WARN-2026-201-TEST1",
-        "employee_id": 201,
-        "warning_type_id": 2,
-        "state": "draft",
-        "has_deduction": False,
-        "date_sent": "2026-10-06",
-    }
+    created = {}
+
+    def _create(values):
+        created.clear()
+        created.update(values)
+        return 9901
+
+    def _read(_letter_id, fields=None):
+        return {
+            "id": 9901,
+            "name": created.get("name", "WARN-2026-201-TEST1"),
+            "employee_id": created.get("employee_id", 201),
+            "warning_type_id": created.get("warning_type_id", 2),
+            "date_sent": created.get("date_sent", date.today().isoformat()),
+            "email_subject": created.get("email_subject", ""),
+            "email_body": created.get("email_body", ""),
+            "notes": created.get("notes", ""),
+            "state": created.get("state", "draft"),
+            "has_deduction": created.get("has_deduction", False),
+            **({"deduction_amount": created["deduction_amount"], "deduction_date": created["deduction_date"]}
+               if created.get("has_deduction") and "deduction_amount" in created else {}),
+        }
+
+    gateway.create_warning_letter.side_effect = _create
+    gateway.read_warning_letter.side_effect = _read
     return gateway
 
 

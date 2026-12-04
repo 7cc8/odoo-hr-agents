@@ -14049,21 +14049,27 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
       `;
       }
 
+      async function downloadSijilPdf(path, filename) {
+        const response = await apiFetch(path);
+        if (!response.ok) return;
+        const href = URL.createObjectURL(await response.blob());
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = filename;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(href), 60000);
+      }
+
       function exportFullSijilPdf() {
-        const token = getApiToken();
-        const url =
-          "/api/sijil/report/pdf" +
-          (token ? "?api_key=" + encodeURIComponent(token) : "");
-        window.open(url, "_blank");
+        return downloadSijilPdf("/api/sijil/report/pdf", "sijil.pdf");
       }
 
       function exportSingleOpPdf(ident) {
-        if (!ident) return;
-        const token = getApiToken();
-        const url =
-          `/api/sijil/operation/${encodeURIComponent(ident)}/pdf` +
-          (token ? "?api_key=" + encodeURIComponent(token) : "");
-        window.open(url, "_blank");
+        if (ident) return downloadSijilPdf(
+          "/api/sijil/operation/" + encodeURIComponent(ident) + "/pdf", "operation.pdf"
+        );
       }
 
       // =========================================================================
@@ -14966,6 +14972,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
       }
 
       function clearDedicatedFile() {
+        dedicatedApproval = null;
         dedicatedSelectedFile = null;
         const fileInput = document.getElementById("dedicatedFileInput");
         if (fileInput) fileInput.value = "";
@@ -14979,6 +14986,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
 
       async function startDedicatedDryRun() {
         if (!dedicatedSelectedFile) return;
+        dedicatedApproval = null;
 
         const btnEl = document.getElementById("startDryRunBtn");
         const statusEl = document.getElementById("dedicatedUploadStatus");
@@ -14989,8 +14997,9 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
 
         const formData = new FormData();
         formData.append("file", dedicatedSelectedFile);
-        currentChatId = `web_upload_${crypto.randomUUID()}`;
-        formData.append("chat_id", currentChatId);
+        const uploadChatId = `web_upload_${crypto.randomUUID()}`;
+        currentChatId = uploadChatId;
+        formData.append("chat_id", uploadChatId);
         const companyVal =
           document.getElementById("dedicatedCompanySelect")?.value ||
           selectedCompanyId;
@@ -15017,6 +15026,12 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
             if (dedOpBadge) dedOpBadge.textContent = currentOperationId;
 
             const r = data.dry_run_report || {};
+            if (r.preview_hash && data.operation_id && dedicatedReportFolder) {
+              dedicatedApproval = {
+                chat_id: uploadChatId, operation_id: data.operation_id,
+                report_folder: dedicatedReportFolder, preview_hash: r.preview_hash,
+              };
+            }
             const total = r.total_rows ?? r.summary?.row_count ?? 0;
             const accepted =
               r.accepted_count ?? r.summary?.status_counts?.accepted ?? 0;
@@ -15065,6 +15080,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
       }
 
       let dedicatedReportFolder = null;
+      let dedicatedApproval = null;
 
       const FAILURE_CODE_MAP_AR = {
         department_not_found: "القسم غير معرف في Odoo",
@@ -15401,7 +15417,8 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
       }
 
       async function handleDedicatedApprove() {
-        if (!currentOperationId) {
+        const approval = dedicatedApproval;
+        if (!approval) {
           const statusEl = document.getElementById("dedicatedUploadStatus");
           if (statusEl)
             statusEl.innerHTML =
@@ -15431,9 +15448,7 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              chat_id: currentChatId,
-              operation_id: currentOperationId,
-              report_folder: dedicatedReportFolder || currentOperationId,
+              ...approval,
               approved_by: "مشغّل النظام",
             }),
           });
@@ -15452,17 +15467,13 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
             if (cancelBtn) cancelBtn.style.display = "none";
 
             if (resultWrap) {
-              const odooBaseUrl = (
-                document.getElementById("settingsUrl")?.value ||
-                "https://edu-training1555.odoo.com"
-              ).replace(/\/+$/, "");
               const respText = data.response || "";
-              const isRecruitment =
-                respText.includes("التوظيف") ||
-                respText.includes("Recruitment");
-              const odooDirectLink = isRecruitment
-                ? `${odooBaseUrl}/odoo/recruitment`
-                : `${odooBaseUrl}/odoo/employees`;
+              const isRecruitment = data.template_type === "recruitment";
+              const odooDirectLink = typeof data.odoo_link === "string" && /^https?:\/\//.test(data.odoo_link)
+                ? data.odoo_link : "";
+              const showOdooLink = data.template_type !== "appraisal" && odooDirectLink;
+              const odooLinkUnavailable = data.template_type === "appraisal" ? ""
+                : '<span role="status">رابط Odoo غير متاح لهذا الاتصال.</span>';
               const odooDirectLabel = isRecruitment
                 ? "فتح شاشة التوظيف في Odoo ↗"
                 : "فتح شاشة الموظفين في Odoo ↗";
@@ -15478,12 +15489,12 @@ input:focus-visible,select:focus-visible,textarea:focus-visible{border-color:var
                   ${escapeHtml(respText || "تم إدخال كافة السجلات المقبولة في قاعدة بيانات Odoo وتوثيق الحدث رسمياً.")}
                 </div>
                 <div style="display: flex; gap: 10px; margin-top: 6px; flex-wrap: wrap; align-items: center;">
-                  <a href="${odooDirectLink}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="text-decoration: none; display: inline-flex; align-items: center; gap: 6px;">
+                  ${showOdooLink ? `<a href="${escapeHtml(odooDirectLink)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="text-decoration: none; display: inline-flex; align-items: center; gap: 6px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
                     <span>${odooDirectLabel}</span>
-                  </a>
+                  </a>` : odooLinkUnavailable}
                   <button type="button" class="btn btn-sm btn-secondary" onclick="openDedicatedRejectionDrawer()">عرض سجل التدقيق التفصيلي</button>
-                  <button type="button" class="btn btn-sm btn-ghost" onclick="resumeOperationInCockpit('${currentOperationId}')">متابعة العملية في قمرة العمليات</button>
+                  <button type="button" class="btn btn-sm btn-ghost" onclick="resumeOperationInCockpit('${escapeHtml(approval.operation_id)}')">متابعة العملية في قمرة العمليات</button>
                 </div>
               </div>
             `;

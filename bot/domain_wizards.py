@@ -27,7 +27,6 @@ from attendance_service import (
     AttendanceDryRunResult,
     AttendanceExecutionResult,
 )
-from odoo_disciplinary_write_gateway import OdooDisciplinaryWriteGateway
 from disciplinary_service import (
     DisciplinaryService,
     DisciplinaryActionSummary,
@@ -136,7 +135,11 @@ from odoo_config_manager import (
 
 
 
-from odoo_config_manager import get_active_odoo_config
+from functools import wraps
+
+from odoo_config_manager import (
+    OdooConnectionScopeError, resolve_legacy_service_connection, resolve_odoo_connection, use_odoo_scope,
+)
 
 from bot.client import (
     TelegramBotClient,
@@ -184,14 +187,63 @@ from bot.media_handlers import execute_via_backend_api
 
 _BOT_LEAVE_SERVICE: Optional[LeaveService] = None
 
+def odoo_wizard_state(**state):
+    return {**state, "odoo_target": resolve_odoo_connection().target_identity}
+
+
+def scoped_wizard_step(drafts):
+    def decorate(handler):
+        @wraps(handler)
+        def step(bot, chat_id, user_id, user_name, text, msg_id=None):
+            key = str(chat_id)
+            draft = drafts.get(key)
+            if draft is None:
+                return False
+            if draft.get("user_id") != str(user_id):
+                return True
+            try:
+                scope = resolve_odoo_connection()
+            except OdooConnectionScopeError:
+                scope = None
+            if scope is None or draft.get("odoo_target") != scope.target_identity:
+                drafts.pop(key, None)
+                bot.send_message(chat_id, "تغيّر اتصال Odoo أو تعذّر التحقق منه. أعد اختيار السجل من القائمة.")
+                return True
+            with use_odoo_scope(scope):
+                return handler(bot, chat_id, user_id, user_name, text, msg_id)
+        return step
+    return decorate
+
+
+def employee_picker_draft(chat_id, wiz_type):
+    drafts = {
+        "leave": ACTIVE_LEAVE_WIZARDS, "attend": ACTIVE_ATTENDANCE_WIZARDS,
+        "disc": ACTIVE_DISCIPLINARY_WIZARDS, "eos": ACTIVE_EOS_WIZARDS,
+        "gr": ACTIVE_GR_WIZARDS, "appraisal": ACTIVE_APPRAISAL_WIZARDS,
+        "loan": ACTIVE_LOAN_WIZARDS, "contract": ACTIVE_CONTRACT_WIZARDS,
+        "payroll": ACTIVE_PAYROLL_WIZARDS, "letter": ACTIVE_LETTER_WIZARDS,
+        "warning": ACTIVE_WARNING_WIZARDS, "expense": ACTIVE_EXPENSE_WIZARDS,
+    }.get(wiz_type.split("_", 1)[0], {})
+    draft = drafts.get(str(chat_id))
+    if draft and draft.get("odoo_target") == resolve_odoo_connection().target_identity:
+        return draft
+    return None
+
+
+def scoped_record_button(data):
+    return f"{data}:{resolve_odoo_connection().target_identity[:24]}"
+
+
 def get_leave_service_for_bot(force_refresh: bool = False) -> LeaveService:
     target = get_tb_symbol("get_leave_service_for_bot")
     if target is not None and target is not get_leave_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_LEAVE_SERVICE
-    if _BOT_LEAVE_SERVICE is not None and not force_refresh:
-        return _BOT_LEAVE_SERVICE
-    repo = OdooReadonlyRepository()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_LEAVE_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    repo = OdooReadonlyRepository(**scope.require_credentials())
     gw = None
     try:
         gw = OdooLeaveWriteGateway(
@@ -202,8 +254,9 @@ def get_leave_service_for_bot(force_refresh: bool = False) -> LeaveService:
         )
     except Exception:
         pass
-    _BOT_LEAVE_SERVICE = LeaveService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_LEAVE_SERVICE
+    service = LeaveService(readonly_repo=repo, write_gateway=gw)
+    _BOT_LEAVE_SERVICE = service
+    return service
 
 
 def show_leaves_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -300,7 +353,7 @@ def show_employee_leaves_balance(bot: TelegramBotClient, chat_id: int | str, emp
 
         kb = {
             "inline_keyboard": [
-                [{"text": "📝 تقديم إجازة لهذا الموظف", "callback_data": f"leave:req_for:{employee_id}"}],
+                [{"text": "📝 تقديم إجازة لهذا الموظف", "callback_data": scoped_record_button(f"leave:req_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة الإجازات", "callback_data": "menu:leaves"}],
             ]
         }
@@ -323,7 +376,7 @@ def prompt_leave_type_selection(bot: TelegramBotClient, chat_id: int | str, empl
     buttons = []
     row = []
     for t in types:
-        row.append({"text": t.name, "callback_data": f"leave_type:{t.id}"})
+        row.append({"text": t.name, "callback_data": scoped_record_button(f"leave_type:{t.id}")})
         if len(row) == 2:
             buttons.append(row)
             row = []
@@ -350,6 +403,8 @@ def resolve_employee_input_for_wizard(
     wiz_type: str,
     cancel_callback: str,
     message_id: Optional[int] = None,
+    *,
+    repository: Optional[OdooReadonlyRepository] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Resolves employee from numeric ID, name, email, or national ID.
@@ -362,7 +417,7 @@ def resolve_employee_input_for_wizard(
     if any(q in clean_text for q in ("؟", "?", "كم", "عدد", "ما هي", "ماهي", "ما هو", "ماهو", "هل", "أين", "كيف", "احسب")):
         return None
 
-    repo = OdooReadonlyRepository()
+    repo = repository or OdooReadonlyRepository()
     cands = repo.search_employee_candidates(clean_text, limit=8)
 
     if not cands:
@@ -381,7 +436,10 @@ def resolve_employee_input_for_wizard(
     if len(cands) == 1:
         return cands[0]
 
-    # Multiple matching employees found! Show interactive selection buttons
+    draft = employee_picker_draft(chat_id, wiz_type)
+    if draft is not None:
+        draft["candidate_picker"] = wiz_type
+        draft["candidate_ids"] = [candidate["id"] for candidate in cands]
     keyboard_rows = []
     for c in cands:
         eid = c.get("id")
@@ -390,7 +448,7 @@ def resolve_employee_input_for_wizard(
         job_title = f" ({job[1]})" if isinstance(job, (list, tuple)) and len(job) > 1 else ""
         btn_text = f"👤 {name} (ID: #{eid}){job_title}"
         keyboard_rows.append([
-            {"text": btn_text, "callback_data": f"wiz_emp:{wiz_type}:{eid}"}
+            {"text": btn_text, "callback_data": scoped_record_button(f"wiz_emp:{wiz_type}:{eid}")}
         ])
     keyboard_rows.append([
         {"text": "❌ إلغاء العملية", "callback_data": cancel_callback}
@@ -407,6 +465,7 @@ def resolve_employee_input_for_wizard(
     return None
 
 
+@scoped_wizard_step(ACTIVE_LEAVE_WIZARDS)
 def handle_leave_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -511,6 +570,15 @@ def handle_leave_wizard_step(
     return False
 
 
+def _send_specialist_execution_issue(bot, chat_id, result, record_id):
+    from html import escape
+
+    detail = escape(result.message_ar)
+    if record_id is not None:
+        detail += f" (سجل Odoo #{record_id})"
+    bot.send_message(chat_id, detail)
+
+
 def execute_leave_via_service(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -541,9 +609,9 @@ def execute_leave_via_service(
             }
             bot.send_message(chat_id, succ_text, reply_markup=kb)
         else:
-            bot.send_message(chat_id, f"❌ <b>فشل تسجيل الإجازة:</b> {res.message_ar}")
+            _send_specialist_execution_issue(bot, chat_id, res, res.leave_id)
     except Exception as exc:
-        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{exc}</code>")
+        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{type(exc).__name__}</code>")
 
 
 # وظائف إدارة الحضور والعمل الإضافي ونظام العمل السعودي (Phase 11: Attendance & Overtime)
@@ -555,9 +623,11 @@ def get_attendance_service_for_bot(force_refresh: bool = False) -> AttendanceSer
     if target is not None and target is not get_attendance_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_ATTENDANCE_SERVICE
-    if _BOT_ATTENDANCE_SERVICE is not None and not force_refresh:
-        return _BOT_ATTENDANCE_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_ATTENDANCE_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -570,8 +640,9 @@ def get_attendance_service_for_bot(force_refresh: bool = False) -> AttendanceSer
         username=cfg.get("username"),
         password=cfg.get("password"),
     )
-    _BOT_ATTENDANCE_SERVICE = AttendanceService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_ATTENDANCE_SERVICE
+    service = AttendanceService(readonly_repo=repo, write_gateway=gw)
+    _BOT_ATTENDANCE_SERVICE = service
+    return service
 
 
 def show_attendance_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -670,11 +741,11 @@ def show_employee_attendance_card(
         kb = {
             "inline_keyboard": [
                 [
-                    {"text": "🟢 تسجيل حضور (Check-In)", "callback_data": f"attend_act:cin:{employee_id}"},
-                    {"text": "🔴 تسجيل انصراف (Check-Out)", "callback_data": f"attend_act:cout:{employee_id}"},
+                    {"text": "🟢 تسجيل حضور (Check-In)", "callback_data": scoped_record_button(f"attend_act:cin:{employee_id}")},
+                    {"text": "🔴 تسجيل انصراف (Check-Out)", "callback_data": scoped_record_button(f"attend_act:cout:{employee_id}")},
                 ],
                 [
-                    {"text": "⏱️ فحص ساعات إضافية لهذا الموظف", "callback_data": f"attend:ot_for:{employee_id}"},
+                    {"text": "⏱️ فحص ساعات إضافية لهذا الموظف", "callback_data": scoped_record_button(f"attend:ot_for:{employee_id}")},
                 ],
                 [
                     {"text": "🔙 عُد لقائمة الحضور", "callback_data": "menu:attendance"}],
@@ -693,6 +764,7 @@ def show_employee_attendance_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_ATTENDANCE_WIZARDS)
 def handle_attendance_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -730,6 +802,7 @@ def handle_attendance_wizard_step(
 
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_in",
+            "odoo_target": resolve_odoo_connection().target_identity,
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -755,6 +828,7 @@ def handle_attendance_wizard_step(
 
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_out",
+            "odoo_target": resolve_odoo_connection().target_identity,
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -871,8 +945,13 @@ def execute_attendance_action_via_service(
     action_info: Dict[str, Any],
     msg_id: Optional[int] = None,
 ) -> None:
-    service = get_attendance_service_for_bot()
     action = action_info.get("action")
+    scope = resolve_odoo_connection()
+    if action in ("check_in", "check_out") and action_info.get("odoo_target") != scope.target_identity:
+        bot.send_message(chat_id, "تغيّر اتصال Odoo أو تعذّر التحقق منه. أعد اختيار الموظف.")
+        return
+    with use_odoo_scope(scope):
+        service = get_attendance_service_for_bot()
     bot.send_message(chat_id, "⏳ جارِ تنفيذ حركة الحضور في Odoo والتحقق المستقل منها...", reply_to_message_id=msg_id)
     try:
         if action == "check_in":
@@ -915,37 +994,18 @@ def execute_attendance_action_via_service(
             }
             bot.send_message(chat_id, succ_text, reply_markup=kb)
         else:
-            bot.send_message(chat_id, f"❌ <b>فشل تنفيذ الحركة:</b> {res.message_ar}")
+            _send_specialist_execution_issue(bot, chat_id, res, res.attendance_id)
     except Exception as exc:
-        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{exc}</code>")
+        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{type(exc).__name__}</code>")
 
 
 # وظائف إدارة الجزاءات والانضباط ونظام العمل السعودي (Phase 12: nthub_hr_disciplinary)
-
-_BOT_DISCIPLINARY_SERVICE: Optional[DisciplinaryService] = None
 
 def get_disciplinary_service_for_bot(force_refresh: bool = False) -> DisciplinaryService:
     target = get_tb_symbol("get_disciplinary_service_for_bot")
     if target is not None and target is not get_disciplinary_service_for_bot:
         return target(force_refresh=force_refresh)
-    global _BOT_DISCIPLINARY_SERVICE
-    if _BOT_DISCIPLINARY_SERVICE is not None and not force_refresh:
-        return _BOT_DISCIPLINARY_SERVICE
-    cfg = get_active_odoo_config()
-    repo = OdooReadonlyRepository(
-        url=cfg.get("url"),
-        db=cfg.get("db"),
-        username=cfg.get("username"),
-        password=cfg.get("password"),
-    )
-    gw = OdooDisciplinaryWriteGateway(
-        url=cfg.get("url"),
-        db=cfg.get("db"),
-        username=cfg.get("username"),
-        password=cfg.get("password"),
-    )
-    _BOT_DISCIPLINARY_SERVICE = DisciplinaryService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_DISCIPLINARY_SERVICE
+    return DisciplinaryService.for_connection()
 
 
 def show_disciplinary_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -1016,8 +1076,12 @@ def show_employee_disciplinary_card(
     employee_id: int,
     message_id: Optional[int] = None
 ) -> None:
-    service = get_disciplinary_service_for_bot()
+    from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+
+    scope = resolve_odoo_connection()
     try:
+        with use_odoo_scope(scope):
+            service = get_disciplinary_service_for_bot()
         summary = service.get_employee_disciplinary_summary(employee_id=employee_id)
         text = (
             f"📊 <b>بطاقة سجل الجزاءات والانضباط</b> ⚖️\n"
@@ -1043,7 +1107,7 @@ def show_employee_disciplinary_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "📝 تسجيل جزاء لهذا الموظف", "callback_data": f"disc:act_for:{employee_id}"}],
+                [{"text": "📝 تسجيل جزاء لهذا الموظف", "callback_data": scoped_record_button(f"disc:act_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة الجزاءات", "callback_data": "menu:disciplinary"}],
             ]
         }
@@ -1060,6 +1124,7 @@ def show_employee_disciplinary_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_DISCIPLINARY_WIZARDS)
 def handle_disciplinary_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -1072,6 +1137,9 @@ def handle_disciplinary_wizard_step(
     if not wiz:
         return False
 
+    from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+
+    scope = resolve_odoo_connection()
     clean_text = text.strip()
     mode = wiz.get("mode")
 
@@ -1081,17 +1149,24 @@ def handle_disciplinary_wizard_step(
         return True
 
     if mode == "summary":
-        emp = resolve_employee_input_for_wizard(bot, chat_id, clean_text, "disc_sum", "menu:disciplinary", msg_id)
+        repo = OdooReadonlyRepository(**scope.config)
+        emp = resolve_employee_input_for_wizard(
+            bot, chat_id, clean_text, "disc_sum", "menu:disciplinary", msg_id, repository=repo,
+        )
         if not emp:
             return True
         ACTIVE_DISCIPLINARY_WIZARDS.pop(str(chat_id), None)
-        show_employee_disciplinary_card(bot, chat_id, emp["id"])
+        with use_odoo_scope(scope):
+            show_employee_disciplinary_card(bot, chat_id, emp["id"])
         return True
 
     if mode == "action":
         step = wiz.get("step")
         if step == "emp":
-            emp = resolve_employee_input_for_wizard(bot, chat_id, clean_text, "disc_act", "menu:disciplinary", msg_id)
+            repo = OdooReadonlyRepository(**scope.config)
+            emp = resolve_employee_input_for_wizard(
+                bot, chat_id, clean_text, "disc_act", "menu:disciplinary", msg_id, repository=repo,
+            )
             if not emp:
                 return True
             emp_id = emp["id"]
@@ -1130,7 +1205,8 @@ def handle_disciplinary_wizard_step(
             reason = parts[2]
             emp_id = wiz["employee_id"]
 
-            service = get_disciplinary_service_for_bot()
+            with use_odoo_scope(scope):
+                service = get_disciplinary_service_for_bot()
             dry_res = service.dry_run_disciplinary_action(
                 employee_id=emp_id,
                 discipline_date=d_date,
@@ -1229,9 +1305,11 @@ def get_eos_service_for_bot(force_refresh: bool = False) -> EOSService:
     if target is not None and target is not get_eos_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_EOS_SERVICE
-    if _BOT_EOS_SERVICE is not None and not force_refresh:
-        return _BOT_EOS_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_EOS_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1244,8 +1322,9 @@ def get_eos_service_for_bot(force_refresh: bool = False) -> EOSService:
         username=cfg.get("username"),
         password=cfg.get("password"),
     )
-    _BOT_EOS_SERVICE = EOSService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_EOS_SERVICE
+    service = EOSService(readonly_repo=repo, write_gateway=gw)
+    _BOT_EOS_SERVICE = service
+    return service
 
 
 def show_eos_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -1345,7 +1424,7 @@ def show_employee_eos_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "💼 احتساب تسوية نهاية الخدمة", "callback_data": f"eos:calc_for:{employee_id}"}],
+                [{"text": "💼 احتساب تسوية نهاية الخدمة", "callback_data": scoped_record_button(f"eos:calc_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة نهاية الخدمة", "callback_data": "menu:eos"}],
             ]
         }
@@ -1362,6 +1441,7 @@ def show_employee_eos_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_EOS_WIZARDS)
 def handle_eos_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -1578,9 +1658,11 @@ def get_gr_service_for_bot(force_refresh: bool = False) -> GRService:
     if target is not None and target is not get_gr_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_GR_SERVICE
-    if _BOT_GR_SERVICE is not None and not force_refresh:
-        return _BOT_GR_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_GR_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1593,8 +1675,9 @@ def get_gr_service_for_bot(force_refresh: bool = False) -> GRService:
         username=cfg.get("username"),
         password=cfg.get("password"),
     )
-    _BOT_GR_SERVICE = GRService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_GR_SERVICE
+    service = GRService(readonly_repo=repo, write_gateway=gw)
+    _BOT_GR_SERVICE = service
+    return service
 
 
 def show_gr_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -1694,7 +1777,7 @@ def show_employee_gr_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "📋 تسجيل معاملة لهذا الموظف", "callback_data": f"gr:tx_for:{employee_id}"}],
+                [{"text": "📋 تسجيل معاملة لهذا الموظف", "callback_data": scoped_record_button(f"gr:tx_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة المعاملات", "callback_data": "menu:gr"}],
             ]
         }
@@ -1711,6 +1794,7 @@ def show_employee_gr_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_GR_WIZARDS)
 def handle_gr_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -1886,9 +1970,11 @@ def get_appraisal_service_for_bot(force_refresh: bool = False) -> AppraisalServi
     if target is not None and target is not get_appraisal_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_APPRAISAL_SERVICE
-    if _BOT_APPRAISAL_SERVICE is not None and not force_refresh:
-        return _BOT_APPRAISAL_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_APPRAISAL_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1901,8 +1987,9 @@ def get_appraisal_service_for_bot(force_refresh: bool = False) -> AppraisalServi
         username=cfg.get("username"),
         password=cfg.get("password"),
     )
-    _BOT_APPRAISAL_SERVICE = AppraisalService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_APPRAISAL_SERVICE
+    service = AppraisalService(readonly_repo=repo, write_gateway=gw)
+    _BOT_APPRAISAL_SERVICE = service
+    return service
 
 
 def show_appraisal_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -1994,7 +2081,7 @@ def show_employee_appraisal_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "📋 تقييم جديد لهذا الموظف", "callback_data": f"appraisal:eval_for:{employee_id}"}],
+                [{"text": "📋 تقييم جديد لهذا الموظف", "callback_data": scoped_record_button(f"appraisal:eval_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة التقييمات", "callback_data": "menu:appraisal"}],
             ]
         }
@@ -2011,6 +2098,7 @@ def show_employee_appraisal_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_APPRAISAL_WIZARDS)
 def handle_appraisal_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -2181,9 +2269,11 @@ def get_loan_service_for_bot(force_refresh: bool = False) -> LoanService:
     if target is not None and target is not get_loan_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_LOAN_SERVICE
-    if _BOT_LOAN_SERVICE is not None and not force_refresh:
-        return _BOT_LOAN_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_LOAN_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -2196,8 +2286,9 @@ def get_loan_service_for_bot(force_refresh: bool = False) -> LoanService:
         username=cfg.get("username"),
         password=cfg.get("password"),
     )
-    _BOT_LOAN_SERVICE = LoanService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_LOAN_SERVICE
+    service = LoanService(readonly_repo=repo, write_gateway=gw)
+    _BOT_LOAN_SERVICE = service
+    return service
 
 
 def show_loan_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -2294,7 +2385,7 @@ def show_employee_loan_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "📋 تسجيل سلفة لهذا الموظف", "callback_data": f"loan:req_for:{employee_id}"}],
+                [{"text": "📋 تسجيل سلفة لهذا الموظف", "callback_data": scoped_record_button(f"loan:req_for:{employee_id}")}],
                 [{"text": "🔙 عُد لقائمة السلف", "callback_data": "menu:loan"}],
             ]
         }
@@ -2311,6 +2402,7 @@ def show_employee_loan_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_LOAN_WIZARDS)
 def handle_loan_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -2475,9 +2567,11 @@ def get_recruitment_service_for_bot(force_refresh: bool = False) -> RecruitmentS
     if target is not None and target is not get_recruitment_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_RECRUITMENT_SERVICE
-    if _BOT_RECRUITMENT_SERVICE is not None and not force_refresh:
-        return _BOT_RECRUITMENT_SERVICE
-    repo = OdooReadonlyRepository()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_RECRUITMENT_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    repo = OdooReadonlyRepository(**scope.require_credentials())
     gw = None
     try:
         gw = OdooRecruitmentWriteGateway(
@@ -2488,8 +2582,9 @@ def get_recruitment_service_for_bot(force_refresh: bool = False) -> RecruitmentS
         )
     except Exception:
         pass
-    _BOT_RECRUITMENT_SERVICE = RecruitmentService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_RECRUITMENT_SERVICE
+    service = RecruitmentService(readonly_repo=repo, write_gateway=gw)
+    _BOT_RECRUITMENT_SERVICE = service
+    return service
 
 
 def show_recruitment_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -2577,7 +2672,7 @@ def show_recruitment_jobs_list(bot: TelegramBotClient, chat_id: int | str, messa
         for j in jobs[:6]:
             icon = "🇸🇦 [سعودة 100%]" if j.is_saudi_only else "🌐 [متاح للجميع]"
             text += f"• <b>{j.name}</b> (#{j.id})\n  └ القسم: {j.department_name} | {icon}\n"
-            buttons.append([{"text": f"➕ ترشيح لوظيفة: {j.name}", "callback_data": f"recruit:for_job:{j.id}"}])
+            buttons.append([{"text": f"➕ ترشيح لوظيفة: {j.name}", "callback_data": scoped_record_button(f"recruit:for_job:{j.id}")}])
 
         buttons.append([{"text": "🔙 عُد لقائمة التوظيف", "callback_data": "menu:recruitment"}])
         kb = {"inline_keyboard": buttons}
@@ -2639,6 +2734,7 @@ def show_applicant_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_RECRUITMENT_WIZARDS)
 def handle_recruitment_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -2805,9 +2901,9 @@ def execute_applicant_via_service(
             }
             bot.send_message(chat_id, succ_text, reply_markup=kb)
         else:
-            bot.send_message(chat_id, f"❌ <b>فشل تسجيل المرشح:</b> {res.message_ar}")
+            _send_specialist_execution_issue(bot, chat_id, res, res.applicant_id)
     except Exception as exc:
-        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{exc}</code>")
+        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{type(exc).__name__}</code>")
 
 
 # =============================================================================
@@ -2821,9 +2917,11 @@ def get_contract_service_for_bot(force_refresh: bool = False) -> ContractService
     if target is not None and target is not get_contract_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_CONTRACT_SERVICE
-    if _BOT_CONTRACT_SERVICE is not None and not force_refresh:
-        return _BOT_CONTRACT_SERVICE
-    repo = OdooReadonlyRepository()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_CONTRACT_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    repo = OdooReadonlyRepository(**scope.require_credentials())
     gw = None
     try:
         gw = OdooContractWriteGateway(
@@ -2834,8 +2932,9 @@ def get_contract_service_for_bot(force_refresh: bool = False) -> ContractService
         )
     except Exception:
         pass
-    _BOT_CONTRACT_SERVICE = ContractService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_CONTRACT_SERVICE
+    service = ContractService(readonly_repo=repo, write_gateway=gw)
+    _BOT_CONTRACT_SERVICE = service
+    return service
 
 
 def show_contract_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -2945,7 +3044,7 @@ def show_employee_contract_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "✏️ تعديل هيكل العقد", "callback_data": f"contract:for_emp:{summary.employee_id}"}],
+                [{"text": "✏️ تعديل هيكل العقد", "callback_data": scoped_record_button(f"contract:for_emp:{summary.employee_id}")}],
                 [{"text": "🔙 عُد لقائمة العقود", "callback_data": "menu:contract"}],
             ]
         }
@@ -2962,6 +3061,7 @@ def show_employee_contract_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_CONTRACT_WIZARDS)
 def handle_contract_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -3124,9 +3224,9 @@ def execute_contract_via_service(
             }
             bot.send_message(chat_id, succ_text, reply_markup=kb)
         else:
-            bot.send_message(chat_id, f"❌ <b>فشل اعتماد العقد:</b> {res.message_ar}")
+            _send_specialist_execution_issue(bot, chat_id, res, res.contract_id)
     except Exception as exc:
-        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{exc}</code>")
+        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{type(exc).__name__}</code>")
 
 
 # =============================================================================
@@ -3140,9 +3240,11 @@ def get_payroll_service_for_bot(force_refresh: bool = False) -> PayrollService:
     if target is not None and target is not get_payroll_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_PAYROLL_SERVICE
-    if _BOT_PAYROLL_SERVICE is not None and not force_refresh:
-        return _BOT_PAYROLL_SERVICE
-    repo = OdooReadonlyRepository()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_PAYROLL_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    repo = OdooReadonlyRepository(**scope.require_credentials())
     gw = None
     try:
         gw = OdooPayrollWriteGateway(
@@ -3153,8 +3255,9 @@ def get_payroll_service_for_bot(force_refresh: bool = False) -> PayrollService:
         )
     except Exception:
         pass
-    _BOT_PAYROLL_SERVICE = PayrollService(readonly_repo=repo, write_gateway=gw)
-    return _BOT_PAYROLL_SERVICE
+    service = PayrollService(readonly_repo=repo, write_gateway=gw)
+    _BOT_PAYROLL_SERVICE = service
+    return service
 
 
 def show_payroll_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -3261,7 +3364,7 @@ def show_employee_payslip_card(
 
         kb = {
             "inline_keyboard": [
-                [{"text": "➕ تدقيق قسيمة جديدة", "callback_data": f"payroll:for_emp:{summary.employee_id}"}],
+                [{"text": "➕ تدقيق قسيمة جديدة", "callback_data": scoped_record_button(f"payroll:for_emp:{summary.employee_id}")}],
                 [{"text": "🔙 عُد لقائمة الرواتب", "callback_data": "menu:payroll"}],
             ]
         }
@@ -3278,6 +3381,7 @@ def show_employee_payslip_card(
             bot.send_message(chat_id, err_text, reply_markup=kb)
 
 
+@scoped_wizard_step(ACTIVE_PAYROLL_WIZARDS)
 def handle_payroll_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -3425,9 +3529,9 @@ def execute_payslip_via_service(
             }
             bot.send_message(chat_id, succ_text, reply_markup=kb)
         else:
-            bot.send_message(chat_id, f"❌ <b>فشل إنشاء قسيمة الراتب:</b> {res.message_ar}")
+            _send_specialist_execution_issue(bot, chat_id, res, res.payslip_id)
     except Exception as exc:
-        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{exc}</code>")
+        bot.send_message(chat_id, f"❌ <b>خطأ أثناء التنفيذ:</b> <code>{type(exc).__name__}</code>")
 
 
 # =============================================================================
@@ -3441,11 +3545,14 @@ def get_analytics_service_for_bot(force_refresh: bool = False) -> AnalyticsServi
     if target is not None and target is not get_analytics_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_ANALYTICS_SERVICE
-    if _BOT_ANALYTICS_SERVICE is not None and not force_refresh:
-        return _BOT_ANALYTICS_SERVICE
-    repo = OdooReadonlyRepository()
-    _BOT_ANALYTICS_SERVICE = AnalyticsService(readonly_repo=repo)
-    return _BOT_ANALYTICS_SERVICE
+    scope = resolve_legacy_service_connection()
+    active = _BOT_ANALYTICS_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.readonly_repo):
+        return active
+    repo = OdooReadonlyRepository(**scope.require_credentials())
+    service = AnalyticsService(readonly_repo=repo)
+    _BOT_ANALYTICS_SERVICE = service
+    return service
 
 
 def show_analytics_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -3736,10 +3843,26 @@ def send_sijil_audit_pdf(bot: TelegramBotClient, chat_id: int | str, msg_id: Opt
         "⏳ <b>جارِ استخراج سجلات الحوكمة وتوليد تقرير التدقيق الرقابي بصيغة PDF عبر الوكيل «سجل»...</b>",
         reply_to_message_id=msg_id,
     )
+    from api.common import verified_odoo_scope
+    from fastapi import HTTPException
+    from sijil_audit_service import SijilAuditService, SijilPdfUnavailable
+
+    scopes = {}
+
+    def visible(record):
+        if record.get("session_owner") != f"telegram:{chat_id}" or not record.get("session_target"):
+            return False
+        target = (record.get("connection_id"), record.get("company_id"))
+        try:
+            if target not in scopes:
+                scopes[target] = verified_odoo_scope(*target)
+        except HTTPException:
+            return False
+        return record["session_target"] == scopes[target].target_identity
+
     try:
-        from sijil_audit_service import SijilAuditService
-        service = SijilAuditService()
-        pdf_path_str, pdf_bytes = service.generate_pdf_report()
+        service = SijilAuditService(operation_visible=visible)
+        pdf_path_str, _ = service.generate_pdf_report()
         summary = service.compile_audit_summary()
 
         caption = (
@@ -3753,10 +3876,10 @@ def send_sijil_audit_pdf(bot: TelegramBotClient, chat_id: int | str, msg_id: Opt
             f"<i>تم التصميم بالمعايير التنفيذية (Resend Black Velvet & Supabase Midnight).</i>"
         )
         bot.send_document(chat_id, Path(pdf_path_str), caption=caption)
-    except Exception as exc:
+    except SijilPdfUnavailable:
         bot.send_message(
             chat_id,
-            f"❌ <b>فشل توليد تقرير PDF:</b> <code>{exc}</code>",
+            "❌ <b>تعذر توليد تقرير PDF صالح.</b>",
             reply_to_message_id=msg_id,
         )
 
@@ -3765,9 +3888,11 @@ _BOT_LETTER_SERVICE: Optional[LetterService] = None
 
 def get_letter_service_for_bot(force_refresh: bool = False) -> LetterService:
     global _BOT_LETTER_SERVICE
-    if _BOT_LETTER_SERVICE is not None and not force_refresh:
-        return _BOT_LETTER_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_LETTER_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -3780,8 +3905,9 @@ def get_letter_service_for_bot(force_refresh: bool = False) -> LetterService:
         username=cfg.get("username"),
         password=cfg.get("api_key") or cfg.get("password"),
     )
-    _BOT_LETTER_SERVICE = LetterService(repo=repo, gateway=gw)
-    return _BOT_LETTER_SERVICE
+    service = LetterService(repo=repo, gateway=gw)
+    _BOT_LETTER_SERVICE = service
+    return service
 
 
 def show_letter_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -3835,11 +3961,11 @@ def start_letter_wizard(
 ) -> None:
     meta = SUPPORTED_LETTER_TYPES.get(letter_type, {})
     title = meta.get("title_ar", "خطاب رسمي")
-    ACTIVE_LETTER_WIZARDS[str(chat_id)] = {
-        "step": "emp_id",
-        "letter_type": letter_type,
-        "user_id": str(user_id),
-    }
+    ACTIVE_LETTER_WIZARDS[str(chat_id)] = odoo_wizard_state(
+        step="emp_id",
+        letter_type=letter_type,
+        user_id=str(user_id),
+    )
     prompt = (
         f"📝 <b>إعداد {title}</b>\n"
         f"────────────────────\n"
@@ -3853,6 +3979,7 @@ def start_letter_wizard(
         bot.send_message(chat_id, prompt, reply_markup=cancel_kb)
 
 
+@scoped_wizard_step(ACTIVE_LETTER_WIZARDS)
 def handle_letter_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -3881,10 +4008,7 @@ def handle_letter_wizard_step(
         emp_id = emp["id"]
         ACTIVE_LETTER_WIZARDS.pop(str(chat_id), None)
 
-        cfg = get_active_odoo_config()
-        repo = OdooReadonlyRepository(
-            url=cfg.get("url"), db=cfg.get("db"), username=cfg.get("username"), api_key=cfg.get("api_key") or cfg.get("password")
-        )
+        repo = OdooReadonlyRepository()
         letters = repo.get_employee_approval_requests(emp_id)
         if not letters:
             bot.send_message(chat_id, f"ℹ️ لا توجد خطابات أو طلبات موافقة مسجلة للموظف #{emp_id}.", reply_to_message_id=msg_id)
@@ -4023,9 +4147,11 @@ _BOT_WARNING_SERVICE: Optional[WarningService] = None
 
 def get_warning_service_for_bot(force_refresh: bool = False) -> WarningService:
     global _BOT_WARNING_SERVICE
-    if _BOT_WARNING_SERVICE is not None and not force_refresh:
-        return _BOT_WARNING_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_WARNING_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -4038,8 +4164,9 @@ def get_warning_service_for_bot(force_refresh: bool = False) -> WarningService:
         username=cfg.get("username"),
         password=cfg.get("api_key") or cfg.get("password"),
     )
-    _BOT_WARNING_SERVICE = WarningService(repo=repo, gateway=gw)
-    return _BOT_WARNING_SERVICE
+    service = WarningService(repo=repo, gateway=gw)
+    _BOT_WARNING_SERVICE = service
+    return service
 
 
 def show_warning_levels_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -4087,11 +4214,11 @@ def start_warning_wizard(
 ) -> None:
     meta = WARNING_LEVELS.get(warning_level, {})
     title = meta.get("title_ar", "إنذار")
-    ACTIVE_WARNING_WIZARDS[str(chat_id)] = {
-        "step": "emp_id",
-        "warning_level": warning_level,
-        "user_id": str(user_id),
-    }
+    ACTIVE_WARNING_WIZARDS[str(chat_id)] = odoo_wizard_state(
+        step="emp_id",
+        warning_level=warning_level,
+        user_id=str(user_id),
+    )
     prompt = (
         f"📝 <b>إعداد {title}</b>\n"
         f"────────────────────\n"
@@ -4105,6 +4232,7 @@ def start_warning_wizard(
         bot.send_message(chat_id, prompt, reply_markup=cancel_kb)
 
 
+@scoped_wizard_step(ACTIVE_WARNING_WIZARDS)
 def handle_warning_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -4290,9 +4418,11 @@ def get_expense_service_for_bot(force_refresh: bool = False) -> ExpenseService:
     if target is not None and target is not get_expense_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_EXPENSE_SERVICE
-    if _BOT_EXPENSE_SERVICE is not None and not force_refresh:
-        return _BOT_EXPENSE_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_EXPENSE_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -4305,8 +4435,9 @@ def get_expense_service_for_bot(force_refresh: bool = False) -> ExpenseService:
         username=cfg.get("username"),
         password=cfg.get("api_key") or cfg.get("password"),
     )
-    _BOT_EXPENSE_SERVICE = ExpenseService(repo=repo, gateway=gw)
-    return _BOT_EXPENSE_SERVICE
+    service = ExpenseService(repo=repo, gateway=gw)
+    _BOT_EXPENSE_SERVICE = service
+    return service
 
 
 def show_expense_menu(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -4360,11 +4491,11 @@ def start_expense_wizard(
 ) -> None:
     meta = SUPPORTED_EXPENSE_CATEGORIES.get(category, {})
     title = meta.get("name_ar", "مطالبة مصروف")
-    ACTIVE_EXPENSE_WIZARDS[str(chat_id)] = {
-        "step": "emp_id",
-        "category": category,
-        "user_id": str(user_id),
-    }
+    ACTIVE_EXPENSE_WIZARDS[str(chat_id)] = odoo_wizard_state(
+        step="emp_id",
+        category=category,
+        user_id=str(user_id),
+    )
     prompt = (
         f"📝 <b>تسجيل {title}</b>\n"
         f"────────────────────\n"
@@ -4378,6 +4509,7 @@ def start_expense_wizard(
         bot.send_message(chat_id, prompt, reply_markup=cancel_kb)
 
 
+@scoped_wizard_step(ACTIVE_EXPENSE_WIZARDS)
 def handle_expense_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -4406,10 +4538,7 @@ def handle_expense_wizard_step(
         emp_id = emp["id"]
         ACTIVE_EXPENSE_WIZARDS.pop(str(chat_id), None)
 
-        cfg = get_active_odoo_config()
-        repo = OdooReadonlyRepository(
-            url=cfg.get("url"), db=cfg.get("db"), username=cfg.get("username"), api_key=cfg.get("api_key") or cfg.get("password")
-        )
+        repo = OdooReadonlyRepository()
         expenses = repo.get_hr_expenses(employee_id=emp_id)
         if not expenses:
             bot.send_message(chat_id, f"ℹ️ لا توجد مصروفات أو عهد مسجلة للموظف #{emp_id}.", reply_to_message_id=msg_id)
@@ -4569,17 +4698,20 @@ def get_expiry_service_for_bot(force_refresh: bool = False) -> DocumentExpirySer
     if target is not None and target is not get_expiry_service_for_bot:
         return target(force_refresh=force_refresh)
     global _BOT_EXPIRY_SERVICE
-    if _BOT_EXPIRY_SERVICE is not None and not force_refresh:
-        return _BOT_EXPIRY_SERVICE
-    cfg = get_active_odoo_config()
+    scope = resolve_legacy_service_connection()
+    active = _BOT_EXPIRY_SERVICE
+    if active is not None and not force_refresh and scope.matches_repository(active.repo):
+        return active
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
         username=cfg.get("username"),
         api_key=cfg.get("api_key") or cfg.get("password"),
     )
-    _BOT_EXPIRY_SERVICE = DocumentExpiryService(repo=repo)
-    return _BOT_EXPIRY_SERVICE
+    service = DocumentExpiryService(repo=repo)
+    _BOT_EXPIRY_SERVICE = service
+    return service
 
 
 def show_expiry_menu_card(
@@ -4624,18 +4756,23 @@ def send_expiry_pdf_report(
     bot.send_message(chat_id, "⏳ جارِ فحص وثائق كافة الموظفين وتوليد تقرير الرصد الرسمي...", reply_to_message_id=msg_id)
     service = get_expiry_service_for_bot()
     scan_res = service.scan_expiries(max_days=90)
-    pdf_path = service.generate_pdf_report(scan_res)
+    from execution_control import ExecutionStopped
+
+    try:
+        pdf_path, html_path = service.generate_report(scan_res)
+    except ExecutionStopped:
+        raise
+    except Exception:
+        bot.send_message(chat_id, "تعذّر توليد تقرير الوثائق لهذه العملية.")
+        return
 
     caption = f"📋 تقرير رصد صلاحيات الوثائق والهويات الرسمي ({scan_res.scan_date}) - {scan_res.total_alerts} تنبيهاً"
-    if pdf_path and os.path.exists(pdf_path):
-        bot.send_document(chat_id, Path(pdf_path), caption=caption)
+    if pdf_path is not None and pdf_path.is_file():
+        bot.send_document(chat_id, pdf_path, caption=caption)
+    elif html_path.is_file():
+        bot.send_document(chat_id, html_path, caption=caption)
     else:
-        html_fname = f"expiry_report_{scan_res.scan_date.replace('-', '')}.html"
-        html_path = os.path.join(EXPIRY_OUTPUT_DIR, html_fname)
-        if os.path.exists(html_path):
-            bot.send_document(chat_id, Path(html_path), caption=caption)
-        else:
-            bot.send_message(chat_id, f"✅ تم فحص الوثائق ({scan_res.total_alerts} تنبيهاً مسجلاً).")
+        bot.send_message(chat_id, "تعذّر إرفاق تقرير الوثائق لهذه العملية.")
 
 
 def show_musleh_info_card(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:

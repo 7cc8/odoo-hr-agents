@@ -18,9 +18,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from approval_plan_schema import ApprovalPlan, ApprovalPlanError, validate_plan_for_execution
+from xmlrpc.client import Fault, ProtocolError, ResponseError
+
+from approval_plan_schema import ApprovalPlan, ApprovalPlanError
+from execution_control import ExecutionStopped, check_execution, current_execution, execution_scope
+from odoo_config_manager import use_odoo_scope
 from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
-from odoo_write_gateway import OdooWriteGateway, WriteGatewayError, EnvironmentGuardError, SAFE_WRITE_FIELDS
+from odoo_write_gateway import OdooWriteGateway, SAFE_WRITE_FIELDS, verify_odoo_readback
 from odoo_delete_gateway import (
     OdooDeleteGateway,
     DeleteGatewayError,
@@ -63,337 +67,268 @@ class KatibService:
         self._password = password
 
     def _get_gateway(self) -> OdooWriteGateway:
-        if self._gateway is not None:
-            return self._gateway
+        from odoo_config_manager import current_odoo_scope, resolve_odoo_write_credentials
 
-        url = self._url or os.environ.get("ODOO_URL", "")
-        db = self._db or os.environ.get("ODOO_DB", "")
-        login = self._login or os.environ.get("ODOO_USER") or os.environ.get("ODOO_USERNAME", "")
-        password = self._password or os.environ.get("ODOO_API_KEY", "")
-
-        if not all([url, db, login, password]):
-            raise KatibSecurityError("بيانات الاتصال ببوابة الكتابة غير مكتملة في ملف البيئة.")
-
-        # فحص البيئة (حارس)
-        all_allowed_dbs = ALLOWED_TEST_DBS | ALLOWED_DEV_DBS
-        if db not in all_allowed_dbs:
-            raise KatibSecurityError(
-                f"حارس البيئة: قاعدة البيانات «{db}» غير مدرجة ضمن بيئات الاختبار المصرح بالكتابة فيها."
-            )
-
-        self._gateway = OdooWriteGateway(url=url, db=db, login=login, password=password)
-        return self._gateway
+        scope = current_odoo_scope()
+        gateway = self._gateway
+        if gateway is not None:
+            if scope is not None:
+                resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+            return gateway
+        config = resolve_odoo_write_credentials(self._url, self._db, self._login, self._password)
+        if config["db"] not in (ALLOWED_TEST_DBS | ALLOWED_DEV_DBS):
+            raise KatibSecurityError("حارس البيئة: اتصال Odoo المحدد غير مصرح به للكتابة.")
+        return OdooWriteGateway(url=config["url"], db=config["db"], login=config["username"], password=config["api_key"])
 
     def _get_delete_gateway(self) -> OdooDeleteGateway:
-        if self._delete_gateway is not None:
-            return self._delete_gateway
+        from odoo_config_manager import current_odoo_scope, resolve_odoo_write_credentials
 
-        url = self._url or os.environ.get("ODOO_URL", "")
-        db = self._db or os.environ.get("ODOO_DB", "")
-        login = self._login or os.environ.get("ODOO_USER") or os.environ.get("ODOO_USERNAME", "")
-        password = self._password or os.environ.get("ODOO_API_KEY", "")
-
-        if not all([url, db, login, password]):
-            raise KatibSecurityError("بيانات الاتصال ببوابة الحذف المعزولة غير مكتملة في ملف البيئة.")
-
-        all_allowed_dbs = ALLOWED_TEST_DBS | ALLOWED_DEV_DBS
-        if db not in all_allowed_dbs:
-            raise KatibSecurityError(
-                f"حارس البيئة: قاعدة البيانات «{db}» غير مصرح بالحذف فيها نهائياً."
-            )
-
-        self._delete_gateway = OdooDeleteGateway(url=url, db=db, login=login, password=password)
-        return self._delete_gateway
+        scope = current_odoo_scope()
+        gateway = self._delete_gateway
+        if gateway is not None:
+            if scope is not None:
+                resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+            return gateway
+        config = resolve_odoo_write_credentials(self._url, self._db, self._login, self._password)
+        if config["db"] not in (ALLOWED_TEST_DBS | ALLOWED_DEV_DBS):
+            raise KatibSecurityError("حارس البيئة: اتصال Odoo المحدد غير مصرح به للكتابة.")
+        return OdooDeleteGateway(url=config["url"], db=config["db"], login=config["username"], password=config["api_key"])
 
     def log_audit_record(self, record: Dict[str, Any]) -> None:
         """توثيق العملية في سجل التدقيق (Append-Only JSONL)."""
         try:
             AUDIT_LOG_DIR.mkdir(parents=True, exist_ok=True)
             with open(AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(record), ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
         except Exception as exc:
-            logger.error("فشل توثيق العملية في سجل التدقيق: %s", exc)
+            logger.error("فشل توثيق العملية في سجل التدقيق: %s", type(exc).__name__)
 
     def log_deletion_record(self, record: Dict[str, Any]) -> None:
         """توثيق عمليات الأرشفة والحذف في سجل مخصص دون تخزين أسرار أو نسخ بيانات شخصية غير لازمة."""
         try:
             AUDIT_LOG_DIR.mkdir(parents=True, exist_ok=True)
             with open(DELETION_AUDIT_LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(record), ensure_ascii=False) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
         except Exception as exc:
-            logger.error("فشل توثيق العملية في سجل تدقيق الحذف: %s", exc)
+            logger.error("فشل توثيق العملية في سجل تدقيق الحذف: %s", type(exc).__name__)
 
-    def create_employee(self, values: Dict[str, Any], context: Optional[Dict[str, Any]] = None) -> int:
-        """إنشاء موظف جديد بعد اعتماد العملية."""
-        gateway = self._get_gateway()
-        new_id = gateway.create_employee(values, context=context)
-        self.log_audit_record({
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "stage": "katib_write",
-            "action": "create_employee",
-            "employee_id": new_id,
-            "values": values,
-            "status": "success",
+    def create_employee(self, values: Dict[str, Any], context=None, *, plan_id=None) -> int:
+        if context:
+            raise KatibSecurityError("لا يمكن تغيير سياق المعاينة المعتمدة.")
+        result = self.execute_approved_action({
+            "plan_id": plan_id, "action_type": "create", "model": "hr.employee", "values": values,
         })
-        return new_id
+        if not result.get("ok"):
+            raise KatibExecutionError("تعذر تأكيد إنشاء الموظف.")
+        return result["record_id"]
 
-    def update_employee(
-        self, employee_id: int, values: Dict[str, Any], context: Optional[Dict[str, Any]] = None
-    ) -> bool:
-        """تعديل موظف موجود بعد اعتماد العملية."""
-        gateway = self._get_gateway()
-        success = gateway.write_employee(employee_id, values, context=context)
-        self.log_audit_record({
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "stage": "katib_write",
-            "action": "update_employee",
-            "employee_id": employee_id,
-            "values": values,
-            "status": "success" if success else "failed",
+    def update_employee(self, employee_id: int, values: Dict[str, Any], context=None, *, plan_id=None) -> bool:
+        if context:
+            raise KatibSecurityError("لا يمكن تغيير سياق المعاينة المعتمدة.")
+        result = self.execute_approved_action({
+            "plan_id": plan_id, "action_type": "update", "model": "hr.employee",
+            "record_id": employee_id, "values": values,
         })
-        return success
+        return result.get("ok") is True
 
+    @execution_scope()
     def execute_approved_action(self, action: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        تنفيذ عملية معتمدة قادمة من منسق المهام «سراج» بعد موافقة صاحب الصلاحية:
-        يدعم الإنشاء (create)، التعديل (update)، الأرشفة (archive)، والحذف المحكوم (delete).
-        الحذف ينفذ حصرياً عبر البوابة المعزولة OdooDeleteGateway لسجل مفرد فقط.
-        
-        P5-S3: التحقق من ApprovalPlan (TTL + استهلاك واحد + مستخدم)
-        """
-        action_type = action.get("action_type") or action.get("type")
-        
-        # P5-S3: فحص ApprovalPlan قبل التنفيذ
+        """Execute the single immutable operation from the persisted human approval."""
+        check_execution()
         plan_id = action.get("plan_id")
         if not plan_id:
-            raise KatibSecurityError(
-                "P5-S3: لا تنفيذ بدون plan_id. كل عملية كتابة تتطلب ApprovalPlan صالحة."
-            )
-        
+            raise KatibSecurityError("لا تنفيذ دون خطة اعتماد محفوظة.")
         try:
-            # تحميل الخطة
-            plan = ApprovalPlan.load(plan_id)
-            
-            # التحقق من صلاحية الخطة (TTL + consumed + approved)
-            validate_plan_for_execution(plan)
-            
-            # استهلاك الخطة (single-use)
-            plan.consume()
-            plan.save()
-            
-            logger.info(f"✅ ApprovalPlan {plan_id} consumed successfully")
-        
-        except ApprovalPlanError as err:
-            logger.error(f"❌ ApprovalPlan validation failed: {err}")
-            raise KatibSecurityError(f"P5-S3: خطة غير صالحة - {err}") from err
+            plan, scope, approved = ApprovalPlan.claim(plan_id, action)
+        except ApprovalPlanError as exc:
+            raise KatibSecurityError(str(exc)) from exc
+        control = current_execution()
+        status = "failed"
+        result = None
+        capability_status = None
+        try:
+            pin = approved.get("_verified_schema")
+            if pin is not None:
+                from dataclasses import replace
 
-        # مسار الأرشفة المحكومة
-        if action_type == "archive":
-            model = action.get("model", "hr.employee")
-            rec_id = action.get("record_id") or action.get("employee_id")
-            if not rec_id or not isinstance(rec_id, int):
-                raise KatibExecutionError("معرف السجل غير محدد أو غير صالح للأرشفة.")
-            gateway = self._get_gateway()
-            ok = gateway.write_record(model, rec_id, {"active": False})
-            del_rec = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "stage": "katib_archive",
-                "action": "archive",
-                "model": model,
-                "record_id": rec_id,
-                "plan_id": action.get("plan_id"),
-                "status": "success" if ok else "failed",
-            }
-            if action.get("conversation_snippet"):
-                del_rec["conversation_snippet"] = action.get("conversation_snippet")
-            if action.get("reason"):
-                del_rec["original_request"] = action.get("reason")
-            if action.get("chat_id"):
-                del_rec["chat_id"] = action.get("chat_id")
-            self.log_deletion_record(del_rec)
-            return {
-                "ok": ok,
-                "action": "archive",
-                "model": model,
-                "record_id": rec_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+                from approval_plan_schema import _approval_capability
 
-        # مسار إلغاء الأرشفة / الاسترجاع (Unarchive / Restore)
-        elif action_type == "unarchive":
-            model = action.get("model", "hr.employee")
-            rec_id = action.get("record_id") or action.get("employee_id")
-            if not rec_id or not isinstance(rec_id, int):
-                raise KatibExecutionError("معرف السجل غير محدد أو غير صالح للاسترجاع من الأرشفة.")
-            gateway = self._get_gateway()
-            ok = gateway.write_record(model, rec_id, {"active": True})
-            del_rec = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "stage": "katib_unarchive",
-                "action": "unarchive",
-                "model": model,
-                "record_id": rec_id,
-                "plan_id": action.get("plan_id"),
-                "status": "success" if ok else "failed",
-            }
-            if action.get("conversation_snippet"):
-                del_rec["conversation_snippet"] = action.get("conversation_snippet")
-            if action.get("reason"):
-                del_rec["original_request"] = action.get("reason")
-            if action.get("chat_id"):
-                del_rec["chat_id"] = action.get("chat_id")
-            self.log_deletion_record(del_rec)
-            return {
-                "ok": ok,
-                "action": "unarchive",
-                "model": model,
-                "record_id": rec_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+                current, relational_defaults = _approval_capability(scope, approved)
+                if current != pin:
+                    raise ApprovalPlanError("schema_drift: أعد المعاينة والاعتماد.")
+                scope = replace(scope, company_id=current["company_id"])
+                approved["_verified_relational_defaults"] = relational_defaults
+            with use_odoo_scope(scope):
+                check_execution()
+                result = self._execute_bound_action(approved, approved["action_type"])
+                check_execution()
+            status = result.get("execution_status") or ("completed" if result.get("ok") is True else "failed")
+            result["execution_status"] = status
+            return result
+        except ExecutionStopped as exc:
+            status = exc.status
+            raise
+        except ApprovalPlanError as exc:
+            capability_status = getattr(exc, "status", "schema_drift")
+            return {"ok": False, "execution_status": "failed", "status": capability_status,
+                    "error": str(exc), "errors": [str(exc)]}
+        except Fault:
+            return {"ok": False, "execution_status": "failed", "status": "odoo_rejected",
+                    "error": "رفض Odoo طلب الكتابة."}
+        except Exception:
+            if control is not None and control.write_dispatched:
+                status = "inconclusive"
+                return {"ok": False, "execution_status": status, "errors": [
+                    "أُرسل أمر الكتابة والنتيجة غير محسومة. راجع السجل دون إعادة التنفيذ.",
+                ]}
+            raise
+        finally:
+            plan.record_execution_status(status)
+            if result is None:
+                self.log_audit_record({
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": "katib_execution",
+                    "plan_id": plan_id,
+                    "action": approved["action_type"],
+                    "model": approved["model"],
+                    "record_id": approved["record_id"],
+                    "status": status,
+                    "capability_status": capability_status,
+                    "schema_fingerprint": approved.get("_verified_schema", {}).get("schema_fingerprint"),
+                })
 
-        # مسار الحذف النهائي المحكوم
-        elif action_type == "delete":
-            model = action.get("model", "hr.employee")
-            record_id = action.get("record_id") or action.get("employee_id")
-            if not record_id or not isinstance(record_id, int):
-                raise KatibExecutionError("معرف السجل غير محدد أو غير صالح للحذف.")
+    def _execute_bound_action(self, action: Dict[str, Any], action_type: str) -> Dict[str, Any]:
+        model = action["model"]
+        record_id = action.get("record_id") or action.get("employee_id")
+        values = action.get("values") or {}
+        result: Dict[str, Any] = {
+            "action": action_type, "model": model, "record_id": record_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "write_acknowledged": False, "readback_verified": None, "verification_status": "not_performed",
+        }
+        deletion = action_type in ("delete", "archive", "unarchive")
 
-            del_gateway = self._get_delete_gateway()
+        if action_type == "delete":
+            from fahas_service import get_fahas_service
+
             try:
-                ok = del_gateway.delete_single_record(model=model, record_id=record_id)
-                del_rec = {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": "katib_delete",
-                    "action": "delete",
-                    "model": model,
-                    "record_id": record_id,
-                    "plan_id": action.get("plan_id"),
-                    "status": "success",
-                }
-                if action.get("conversation_snippet"):
-                    del_rec["conversation_snippet"] = action.get("conversation_snippet")
-                if action.get("reason"):
-                    del_rec["original_request"] = action.get("reason")
-                if action.get("chat_id"):
-                    del_rec["chat_id"] = action.get("chat_id")
-                self.log_deletion_record(del_rec)
-                return {
-                    "ok": True,
-                    "action": "delete",
-                    "model": model,
-                    "record_id": record_id,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                }
-            except DeleteGatewayOdooRejectionError as err:
-                del_rec = {
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": "katib_delete",
-                    "action": "delete",
-                    "model": model,
-                    "record_id": record_id,
-                    "plan_id": action.get("plan_id"),
-                    "status": "odoo_rejected",
-                    "error": str(err),
-                }
-                if action.get("conversation_snippet"):
-                    del_rec["conversation_snippet"] = action.get("conversation_snippet")
-                if action.get("reason"):
-                    del_rec["original_request"] = action.get("reason")
-                if action.get("chat_id"):
-                    del_rec["chat_id"] = action.get("chat_id")
-                self.log_deletion_record(del_rec)
-                return {
-                    "ok": False,
-                    "status": "odoo_rejected",
-                    "action": "delete",
-                    "model": model,
-                    "record_id": record_id,
-                    "error": str(err),
-                }
-
-        elif action_type == "update":
-            model = action.get("model", "hr.employee")
-            rec_id = action.get("record_id") or action.get("employee_id")
-            if not rec_id or not isinstance(rec_id, int):
-                raise KatibExecutionError("معرف السجل غير محدد أو غير صالح للتعديل.")
-            field_name = action.get("field")
-            new_val = action.get("new_value")
-            values = action.get("values") or {field_name: new_val}
-            
-            if model == "hr.employee":
-                ok = self.update_employee(rec_id, values)
+                gateway = self._get_delete_gateway()
+                _require_approved_gateway(gateway, action)
+                result["write_acknowledged"] = gateway.delete_single_record(model, record_id)
+            except DeleteGatewayOdooRejectionError:
+                result.update(status="odoo_rejected", error="رفض Odoo طلب الحذف.")
+            if result["write_acknowledged"] is True:
+                evidence = get_fahas_service().verify_record_status(model, record_id, "deleted")
+                verified = evidence.get("verified") is True
+                unavailable = evidence.get("state") == "inconclusive"
+                result.update(readback_verified=None if unavailable else verified,
+                              verification_status="unavailable" if unavailable else ("verified" if verified else "mismatch"))
+        else:
+            gateway = self._get_gateway()
+            _require_approved_gateway(gateway, action)
+            if action_type == "create":
+                if set(values) - SAFE_WRITE_FIELDS:
+                    raise KatibExecutionError("تحتوي المعاينة على حقول كتابة غير مدعومة.")
+                record_id = (gateway.create_employee(values, context=None) if model == "hr.employee"
+                             else gateway.create_record(model, values))
+                if type(record_id) is not int or record_id < 1:
+                    raise KatibExecutionError("لم يعُد Odoo بمعرّف صالح للسجل.")
+                result.update(write_acknowledged=True, record_id=record_id)
+            elif action_type in ("update", "archive", "unarchive"):
+                if deletion:
+                    values = {"active": action_type == "unarchive"}
+                try:
+                    result["write_acknowledged"] = (gateway.write_employee(record_id, values, context=None)
+                                                    if model == "hr.employee" and not deletion
+                                                    else gateway.write_record(model, record_id, values))
+                except (OSError, ProtocolError, ResponseError):
+                    control = current_execution()
+                    if control is None or not control.write_dispatched:
+                        raise
+                    # The approved ID is an exact reference, unlike a name search after creation.
+                    result["write_acknowledged"] = None
             else:
-                gw = self._get_gateway()
-                ok = gw.write_record(model, rec_id, values)
-                self.log_audit_record({
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": "katib_write",
-                    "action": "update_record",
-                    "model": model,
-                    "record_id": rec_id,
-                    "values": values,
-                    "status": "success" if ok else "failed",
-                })
-            return {
-                "ok": ok,
-                "action": "update",
-                "model": model,
-                "record_id": rec_id,
-                "employee_id": rec_id,
-                "values": values,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+                raise KatibExecutionError(f"نوع العملية «{action_type}» غير مدعوم لدى كاتب.")
 
-        elif action_type == "create":
-            model = action.get("model", "hr.employee")
-            raw_vals = action.get("values") or {}
-            if not raw_vals:
-                raw_vals = {
-                    "name": action.get("name"),
-                    "work_email": action.get("work_email"),
-                    "company_id": action.get("company_id"),
-                }
-            clean_vals = {}
-            for k, v in raw_vals.items():
-                if str(k).startswith("custom_field_"):
-                    continue
-                if v is None or v == "":
-                    continue
-                if k in SAFE_WRITE_FIELDS:
-                    clean_vals[k] = v
+            if result["write_acknowledged"] is not False:
+                from approval_plan_schema import (
+                    _APPROVAL_COMPANY_MODELS,
+                    _APPROVAL_RELATIONS,
+                )
 
-            if "name" not in clean_vals or not clean_vals["name"]:
-                clean_vals["name"] = action.get("name") or action.get("record_name") or action.get("employee_name") or "سجل جديد"
+                pinned_relations = dict(action.get("_verified_relational_defaults", {}))
+                pin = action.get("_verified_schema")
+                if pin is not None:
+                    pinned_relations.update({name: values[name] for name in _APPROVAL_RELATIONS if name in values})
+                    if model in _APPROVAL_COMPANY_MODELS:
+                        pinned_relations["company_id"] = pin["company_id"]
+                expected = {"id": record_id, **values, **pinned_relations}
 
-            if model == "hr.employee":
-                new_id = self.create_employee(clean_vals)
-            else:
-                gw = self._get_gateway()
-                new_id = gw.create_record(model, clean_vals)
-                self.log_audit_record({
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": "katib_write",
-                    "action": "create_record",
-                    "model": model,
-                    "record_id": new_id,
-                    "values": clean_vals,
-                    "status": "success",
-                })
-            return {
-                "ok": True,
-                "action": "create",
-                "model": model,
-                "record_id": new_id,
-                "employee_id": new_id,
-                "values": clean_vals,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
+                def read_effect():
+                    stored = gateway.read_record(model, record_id, list(expected))
+                    if not isinstance(stored, dict):
+                        return stored
+                    for field in pinned_relations:
+                        actual = stored.get(field)
+                        if isinstance(actual, (tuple, list)) and len(actual) == 2:
+                            actual = actual[0]
+                        if type(actual) is not int or actual <= 0:
+                            return None
+                    return stored
 
-        raise KatibExecutionError(f"نوع العملية «{action_type}» غير مدعوم لدى كاتب.")
+                result.update(verify_odoo_readback(read_effect, expected))
+
+        from agent_events_service import scoped_specialist_audit_metadata
+
+        verified = result["readback_verified"] is True
+        if verified:
+            status = "completed"
+        elif result["write_acknowledged"] is None or result["verification_status"] == "unavailable":
+            status = "inconclusive"
+        else:
+            status = "failed"
+        result.update(ok=verified, execution_status=status, employee_id=record_id)
+        if status == "failed" and result["verification_status"] == "mismatch":
+            result["errors"] = ["أظهر التحقق الراجع اختلاف الأثر عن المعاينة المعتمدة."]
+        audit = {
+            **result, "status": "success" if verified else result.get("status", status),
+            "stage": f"katib_{action_type}", "plan_id": action.get("plan_id"),
+            "changed_fields": sorted(values), **scoped_specialist_audit_metadata(None),
+            "schema_fingerprint": action.get("_verified_schema", {}).get("schema_fingerprint"),
+        }
+        if deletion:
+            self.log_deletion_record(audit)
+        else:
+            self.log_audit_record(audit)
+        return result
+
+
+def _require_approved_gateway(gateway, action):
+    pin = action.get("_verified_schema")
+    if pin is None:
+        return
+    from approval_plan_schema import CapabilityApprovalError
+    from odoo_config_manager import (
+        OdooConnectionScopeError,
+        current_odoo_scope,
+        resolve_odoo_write_credentials,
+    )
+
+    scope = current_odoo_scope()
+    if scope is None or scope.company_id != pin["company_id"]:
+        raise CapabilityApprovalError("permission_denied")
+    try:
+        resolve_odoo_write_credentials(gateway.url, gateway.db, gateway.login, gateway._password)
+    except OdooConnectionScopeError:
+        raise CapabilityApprovalError("permission_denied") from None
+    if type(gateway.uid) is not int or gateway.uid != pin["uid"]:
+        raise CapabilityApprovalError("permission_denied")
 
 
 # التوافقية العكسية: خدمة كاتب الإجرائية مقابل وكيل كاتب الذكي (agents.katib_agent.KatibAgent)

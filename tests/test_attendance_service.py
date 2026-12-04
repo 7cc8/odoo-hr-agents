@@ -69,6 +69,14 @@ def mock_write_gateway():
         "check_out": False,
         "worked_hours": 0.0,
     }
+    def read_attendance(attendance_id, fields):
+        if gw.check_out.called:
+            moment = gw.check_out.call_args.kwargs["check_out_dt"]
+            return {**gw.read_attendance.return_value, "id": attendance_id,
+                    "check_out": moment.isoformat(), "worked_hours": 9.0}
+        moment = gw.check_in.call_args.kwargs["check_in_dt"]
+        return {**gw.read_attendance.return_value, "id": attendance_id, "check_in": moment.isoformat()}
+    gw.read_attendance.side_effect = read_attendance
     return gw
 
 

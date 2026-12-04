@@ -60,54 +60,65 @@ def test_format_tool_trace_katib_write():
     assert "تحديث بيانات السجل" in trace["summary"]
 
 
-def test_conversational_true_reasoning_no_odoo():
+@pytest.fixture
+def recorded_provider(monkeypatch):
+    from unittest.mock import Mock
+
+    provider = Mock(return_value={
+        "role": "assistant", "content": "أهلاً بك", "reasoning_content": "private-provider-text",
+    })
+    monkeypatch.setattr("llm_config_manager.check_local_health", lambda *a, **kw: {"available": True})
+    monkeypatch.setattr(SerajLLMService, "_call_llm", provider)
+    return provider
+
+
+def test_conversational_true_reasoning_no_odoo(recorded_provider):
     seraj = SerajLLMService()
-    # استفسار حواري خالص بدون أدوات
     reply = seraj.chat_turn("مرحباً بك سراج، كيف حالك اليوم؟", chat_id="test_conv_1")
-    assert isinstance(reply, str)
-    assert hasattr(seraj, "last_turn_reasoning_steps")
-    steps = seraj.last_turn_reasoning_steps
-    assert len(steps) >= 1
-    thought_step = steps[0]
-    assert thought_step["type"] == "thought"
-    assert thought_step["agent"] == "seraj"
-    # التأكد من عدم إقحام فاحص أو Odoo في الاستنتاج الحواري
-    assert "فاحص" not in thought_step["text"]
-    assert "Odoo" not in thought_step["text"]
-    assert "أودو" not in thought_step["text"]
+    assert reply == "أهلاً بك"
+    assert recorded_provider.called
+    assert seraj.last_turn_reasoning_steps == []
 
 
-def test_pronoun_resolution_reasoning_step():
+def test_pronoun_resolution_reasoning_step(recorded_provider, caplog):
+    import logging
+
     seraj = SerajLLMService()
     session = seraj.session_manager.get_session("test_pronoun_1")
+    session.connection_id = "default"
     session.update_active_entities(employee_name="أحمد الغامدي", employee_id=101)
 
-    # إرسال استفسار بضمير يعتمد على الذاكرة
-    seraj.chat_turn("كم راتبه؟", chat_id="test_pronoun_1")
-    steps = seraj.last_turn_reasoning_steps
-    thought_steps = [s for s in steps if s.get("type") == "thought"]
-    assert len(thought_steps) >= 1
-    # التأكد من ظهور خطوة فهم السياق وربط الإدخال بالموظف
-    assert any("أحمد الغامدي" in s["text"] for s in thought_steps)
+    with caplog.at_level(logging.INFO, logger="seraj_llm_service"):
+        seraj.chat_turn("ما وظيفته؟", chat_id=session.chat_id)
+
+    assert any("Resolved pronoun" in msg and "أحمد الغامدي" in msg for msg in caplog.messages)
+    assert all(step["type"] == "tool" for step in seraj.last_turn_reasoning_steps)
 
 
-def test_api_chat_returns_reasoning_steps():
-    client = TestClient(app)
+def test_api_chat_returns_reasoning_steps(recorded_provider):
+    from tests.conftest import TEST_WRITE_TOKEN
+
+    recorded_provider.side_effect = [
+        {"role": "assistant", "content": "", "reasoning_content": "private-provider-text",
+         "tool_calls": [{"id": "fixture-call", "type": "function", "function": {
+             "name": "calculate_eosb", "arguments": '{"service_years":6,"last_salary":10000}',
+         }}]},
+        {"role": "assistant", "content": "تم الحساب", "reasoning_content": "private-provider-text"},
+    ]
+    client = TestClient(app, headers={"X-API-Key": TEST_WRITE_TOKEN})
     res = client.post(
         "/api/seraj/chat",
-        json={
-            "message": "أهلاً وسهلاً",
-            "chat_id": "test_api_reasoning",
-            "company_id": 1,
-        },
+        json={"message": "أهلاً وسهلاً", "chat_id": "test_api_reasoning"},
     )
-    assert res.status_code == 200
+    assert res.status_code == 200, res.text
     data = res.json()
     assert data["status"] == "success"
+    assert "private-provider-text" not in res.text
     assert "reasoning_steps" in data
     assert isinstance(data["reasoning_steps"], list)
     assert len(data["reasoning_steps"]) >= 1
     step0 = data["reasoning_steps"][0]
-    assert "agent" in step0
+    assert step0["type"] == "tool"
+    assert step0["agent"] == "mudaqqiq"
+    assert "calculate_eosb" in step0["call_repr"]
     assert "duration_ms" in step0
-

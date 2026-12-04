@@ -13,14 +13,19 @@
 
 from __future__ import annotations
 
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+from execution_control import execution_scope
+
 import os
 import json
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, date, timedelta, timezone
+from datetime import UTC, datetime, date, timedelta
 from typing import Any, Dict, List, Optional
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_attendance_write_gateway import OdooAttendanceWriteGateway
 from saudi_labor_law_rules import (
     calculate_overtime_pay,
@@ -96,9 +101,10 @@ class AttendanceExecutionResult:
     timestamp_recorded: str
     worked_hours: float
     overtime_hours: float
-    readback_verified: bool
+    readback_verified: bool | None
     message_ar: str
     audit_logged: bool
+    execution_status: str | None = None
 
 
 class AttendanceService:
@@ -307,6 +313,7 @@ class AttendanceService:
         if is_valid:
             token = f"ATTEND-{uuid.uuid4().hex[:8].upper()}"
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
                 "employee_id": employee_id,
                 "employee_name": emp_name,
                 "date": date_str,
@@ -336,6 +343,7 @@ class AttendanceService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def record_check_in(
         self,
         employee_id: int,
@@ -385,29 +393,26 @@ class AttendanceService:
         if not self.write_gateway:
             raise RuntimeError("بوابة كتابة الحضور OdooAttendanceWriteGateway غير مهيأة.")
 
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(UTC)
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        created_id = self.write_gateway.check_in(employee_id=employee_id, check_in_dt=now_dt)
-
-        # Readback verification
-        readback = self.write_gateway.read_attendance(
-            attendance_id=created_id,
-            fields=["id", "employee_id", "check_in", "check_out"]
+        created_id, evidence, _ = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.check_in(employee_id=employee_id, check_in_dt=now_dt),
+            self.write_gateway.read_attendance,
+            {"employee_id": employee_id, "check_in": now_str},
         )
-        readback_ok = bool(readback and readback.get("id") == created_id)
 
         # Audit log
-        self._write_audit_log({
+        audit_logged = self._write_audit_log({
             "timestamp": now_str,
             "action": "CHECK_IN",
             "attendance_id": created_id,
             "employee_id": employee_id,
-            "readback_verified": readback_ok,
+            **evidence,
         })
 
         return AttendanceExecutionResult(
-            success=True,
+            success=evidence["readback_verified"] is True,
             attendance_id=created_id,
             employee_id=employee_id,
             employee_name=emp_name,
@@ -415,11 +420,13 @@ class AttendanceService:
             timestamp_recorded=now_str,
             worked_hours=0.0,
             overtime_hours=0.0,
-            readback_verified=readback_ok,
-            message_ar=f"تم تسجيل حضور الموظف {emp_name} بنجاح في Odoo (سجل #{created_id}).",
-            audit_logged=True
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم تسجيل حضور الموظف {emp_name} بنجاح في Odoo (سجل #{created_id})."),
+            audit_logged=audit_logged
         )
 
+    @execution_scope()
     def record_check_out(
         self,
         employee_id: int,
@@ -469,32 +476,30 @@ class AttendanceService:
             raise RuntimeError("بوابة كتابة الحضور OdooAttendanceWriteGateway غير مهيأة.")
 
         att_id = active_att["id"]
-        now_dt = datetime.now(timezone.utc)
+        now_dt = datetime.now(UTC)
         now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-        self.write_gateway.check_out(attendance_id=att_id, check_out_dt=now_dt)
-
-        # Readback verification
-        readback = self.write_gateway.read_attendance(
-            attendance_id=att_id,
-            fields=["id", "employee_id", "check_in", "check_out", "worked_hours"]
+        att_id, evidence, readback = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.check_out(attendance_id=att_id, check_out_dt=now_dt),
+            self.write_gateway.read_attendance,
+            {"employee_id": employee_id, "check_out": now_str}, target_id=att_id, extra_fields=("worked_hours",),
         )
-        readback_ok = bool(readback and readback.get("check_out"))
-        w_hours = float(readback.get("worked_hours") or 0.0) if readback else 0.0
+
+        w_hours = float(readback["worked_hours"]) if type(readback.get("worked_hours")) in (float, int) else 0.0
         ot_hours = max(w_hours - STANDARD_DAILY_WORKING_HOURS, 0.0)
 
         # Audit log
-        self._write_audit_log({
+        audit_logged = self._write_audit_log({
             "timestamp": now_str,
             "action": "CHECK_OUT",
             "attendance_id": att_id,
             "employee_id": employee_id,
             "worked_hours": w_hours,
-            "readback_verified": readback_ok,
+            **evidence,
         })
 
         return AttendanceExecutionResult(
-            success=True,
+            success=evidence["readback_verified"] is True,
             attendance_id=att_id,
             employee_id=employee_id,
             employee_name=emp_name,
@@ -502,11 +507,13 @@ class AttendanceService:
             timestamp_recorded=now_str,
             worked_hours=round(w_hours, 2),
             overtime_hours=round(ot_hours, 2),
-            readback_verified=readback_ok,
-            message_ar=f"تم تسجيل انصراف الموظف {emp_name} بنجاح (ساعات العمل: {w_hours:,.2f} ساعة).",
-            audit_logged=True
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم تسجيل انصراف الموظف {emp_name} بنجاح (ساعات العمل: {w_hours:,.2f} ساعة)."),
+            audit_logged=audit_logged
         )
 
+    @execution_scope()
     def apply_attendance_entry(
         self,
         approval_token: str,
@@ -530,7 +537,8 @@ class AttendanceService:
                 audit_logged=False
             )
 
-        if approval_token not in self._pending_approvals:
+        payload = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo)
+        if not payload:
             return AttendanceExecutionResult(
                 success=False,
                 attendance_id=None,
@@ -545,7 +553,6 @@ class AttendanceService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token)
         emp_id = payload["employee_id"]
 
         if not self.write_gateway:
@@ -558,27 +565,23 @@ class AttendanceService:
             "check_out": payload["check_out"],
         }
 
-        created_id = self.write_gateway.create_attendance_record(vals)
-
-        # Readback verification
-        readback = self.write_gateway.read_attendance(
-            attendance_id=created_id,
-            fields=["id", "employee_id", "check_in", "check_out", "worked_hours"]
+        created_id, evidence, _ = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.create_attendance_record(vals),
+            self.write_gateway.read_attendance,
+            {"employee_id": emp_id, "check_in": vals["check_in"], "check_out": vals["check_out"]},
         )
-        readback_ok = bool(readback and readback.get("id") == created_id)
 
         # Audit log
-        self._write_audit_log({
-            "timestamp": datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+        audit_logged = self._write_audit_log({
+            "timestamp": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S"),
             "action": "CREATE_RECORD",
             "attendance_id": created_id,
             "employee_id": emp_id,
-            "token": approval_token,
-            "readback_verified": readback_ok,
+            **evidence,
         })
 
         return AttendanceExecutionResult(
-            success=True,
+            success=evidence["readback_verified"] is True,
             attendance_id=created_id,
             employee_id=emp_id,
             employee_name=payload["employee_name"],
@@ -586,15 +589,21 @@ class AttendanceService:
             timestamp_recorded=payload["date"],
             worked_hours=payload["worked_hours"],
             overtime_hours=payload["overtime_hours"],
-            readback_verified=readback_ok,
-            message_ar=f"تم تسجيل حركة الدوام بنجاح في Odoo (سجل #{created_id}).",
-            audit_logged=True
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم تسجيل حركة الدوام بنجاح في Odoo (سجل #{created_id})."),
+            audit_logged=audit_logged
         )
 
-    def _write_audit_log(self, entry: Dict[str, Any]) -> None:
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
         try:
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+
+                entry = {**entry, **scoped_specialist_audit_metadata(self.readonly_repo)}
+                f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
+            return True
         except Exception as e:
-            print(f"[AUDIT ERROR] Failed to write attendance audit log: {e}")
+            print(f"[AUDIT ERROR] Failed to write attendance audit log: {type(e).__name__}")
+            return False

@@ -6,13 +6,16 @@ import sys
 import json
 import time
 import logging
+import re
 import urllib.request
 import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 import dry_run_report
+import parser
 from odoo_readonly_repository import OdooReadonlyRepository
 
 from bot.client import (
@@ -22,7 +25,6 @@ from bot.client import (
     get_tb_symbol,
     is_autofix_enabled,
     PENDING_CONFIRMATIONS,
-    DEFAULT_COMPANY_ID,
     DEFAULT_MAX_ROWS,
     WRITE_API_TOKEN,
     API_BASE_URL,
@@ -49,10 +51,19 @@ def handle_excel_document(
         )
         return
 
+    size = doc.get("file_size")
+    if type(size) is int and size > parser.MAX_FILE_SIZE_BYTES:
+        bot.send_message(chat_id, parser.xlsx_size_limit_message(), reply_to_message_id=message_id)
+        return
+
     bot.send_message(chat_id, f"⏳ جارِ استلام وفحص ملف <code>{file_name}</code> استباقياً واعتماده...", reply_to_message_id=message_id)
 
     safe_dest = UPLOAD_DIR / f"{int(time.time())}_{file_name}"
-    success = bot.download_file(doc["file_id"], safe_dest)
+    try:
+        success = bot.download_file(doc["file_id"], safe_dest, max_bytes=parser.MAX_FILE_SIZE_BYTES)
+    except OverflowError:
+        bot.send_message(chat_id, parser.xlsx_size_limit_message(), reply_to_message_id=message_id)
+        return
     if not success:
         bot.send_message(chat_id, "❌ فشل تحميل الملف من خوادم تيليقرام. يرجى إعادة المحاولة.")
         return
@@ -64,9 +75,11 @@ def handle_excel_document(
         return
 
     run_id = report_dict["header"]["run_id"]
+    company_id = report_dict["header"].get("target_company_id")
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_output_dir = Path("output") / f"{run_id}_{timestamp}"
-    run_output_dir.mkdir(parents=True, exist_ok=True)
+    preview_folder = f"{run_id}_{timestamp}_{uuid4().hex[:8]}"
+    run_output_dir = Path("output") / preview_folder
+    run_output_dir.mkdir(parents=True)
     dry_run_report.write_report_files(report_dict, run_output_dir)
 
     summary = report_dict["summary"]
@@ -89,7 +102,10 @@ def handle_excel_document(
         "source_file_name": file_name,
         "accepted_rows": [r["excel_row_number"] for r in report_dict["rows"] if r["final_status"] == "accepted"],
         "user_id": str(user_id),
+        "chat_id": str(chat_id),
         "user_name": user_name,
+        "preview_hash": report_dict["preview_hash"],
+        "company_id": company_id,
     }
     session_file.write_text(json.dumps(session_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -113,20 +129,20 @@ def handle_excel_document(
 
     text += (
         f"👤 <b>المعتمد:</b> {user_name}\n"
-        f"🏢 <b>المنشأة:</b> شركة النخبة الذكية للتقنية (15)\n\n"
+        f"🏢 <b>المنشأة المعتمدة في الفحص:</b> {company_id or 'غير محددة'}\n\n"
         f"اختر الإجراء المناسب للمتابعة:"
     )
 
     keyboard_rows = []
-    if accepted > 0:
+    if accepted > 0 and company_id:
         keyboard_rows.append([
-            {"text": f"🚀 اعتمد وأنشئ ({accepted}) في Odoo", "callback_data": f"approve:{run_id}"},
-            {"text": "❌ تراجع عن العملية", "callback_data": f"cancel:{run_id}"},
+            {"text": f"🚀 اعتمد وأنشئ ({accepted}) في Odoo", "callback_data": f"approve:{preview_folder}"},
+            {"text": "❌ تراجع عن العملية", "callback_data": f"cancel:{preview_folder}"},
         ])
 
     if review > 0 or rejected > 0:
         keyboard_rows.append([
-            {"text": f"🛠️ استشر «مصلح» لعلاج ({review + rejected}) صفوف معطوبة", "callback_data": f"musleh:heal:{run_id}"}
+            {"text": f"🛠️ استشر «مصلح» لعلاج ({review + rejected}) صفوف معطوبة", "callback_data": f"musleh:heal:{preview_folder}"}
         ])
 
     inline_keyboard = {"inline_keyboard": keyboard_rows}
@@ -227,9 +243,23 @@ def handle_approval_callback(
         log_telegram_audit(user_id, chat_id, "cancel_clicked", {"run_id": run_id})
         return
 
-    # Section 5.1: "يتطلب كلمة تأكيد مكتوبة (تأكيد) قبل التنفيذ، لا ضغطة زر واحدة فقط"
+    try:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", run_id):
+            raise ValueError("invalid preview folder")
+        session_file = Path("output") / run_id / "telegram_session.json"
+        session = json.loads(session_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        session = {}
+    if (session.get("user_id") != str(user_id) or session.get("chat_id") != str(chat_id)
+            or not session.get("preview_hash") or type(session.get("company_id")) is not int):
+        bot.answer_callback_query(callback_query_id, "المعاينة غير متاحة. أعد فحص الملف.")
+        return
+
+    # Written confirmation refers to the exact report in the earlier Telegram message.
     PENDING_CONFIRMATIONS[str(chat_id)] = {
         "run_id": run_id,
+        "preview_hash": session["preview_hash"],
+        "company_id": session["company_id"],
         "user_id": str(user_id),
         "user_name": user_name,
         "timestamp": time.time(),
@@ -414,7 +444,11 @@ def handle_musleh_heal_callback(
             heal_kb_rows.append([
                 {"text": "⚡ تفعيل التصحيح التلقائي وإعادة الفحص", "callback_data": f"musleh:heal_auto:{run_id}"}
             ])
-        if ready_count > 0:
+        approved_rows = {row["excel_row_number"] for row in val_rows if row["final_status"] == "accepted"}
+        healed_rows = {row["excel_row_number"] for row in accepted_rows_list}
+        if ready_count > 0 and healed_rows != approved_rows:
+            heal_msg += "\nأعد رفع الملف المصحح لفحص الصفوف المعدلة واعتمادها."
+        elif ready_count > 0:
             heal_kb_rows.append([
                 {"text": f"🚀 اعتمد وأنشئ ({ready_count}) في Odoo الآن", "callback_data": f"approve:{run_id}"},
                 {"text": "❌ تراجع", "callback_data": f"cancel:{run_id}"},
@@ -437,8 +471,11 @@ def execute_via_backend_api(
     user_name: str,
     run_id: str,
     reply_to_msg_id: int,
+    *,
+    preview_hash: str,
+    company_id: int,
 ) -> None:
-    """Executes creation by calling the centralized Backend API (/write) rather than direct writer (Section 5.2)."""
+    """Submit the previously presented preview to the shared quick approval route."""
     if not WRITE_API_TOKEN:
         bot.send_message(
             chat_id,
@@ -457,8 +494,9 @@ def execute_via_backend_api(
     api_url = f"{API_BASE_URL.rstrip('/')}/api/approve-and-execute"
     payload = {
         "run_id": run_id,
+        "preview_hash": preview_hash,
         "approved_by": f"{user_name} (Telegram ID: {user_id})",
-        "company_id": DEFAULT_COMPANY_ID,
+        "company_id": company_id,
         "max_rows": DEFAULT_MAX_ROWS,
     }
 
@@ -482,7 +520,7 @@ def execute_via_backend_api(
                 lines = [
                     f"🎉 <b>اكتمل الإنشاء الحي في Odoo بنجاح!</b>",
                     f"────────────────────",
-                    f"🏢 <b>الشركة:</b> شركة النخبة الذكية للتقنية (15)",
+                    f"🏢 <b>المنشأة:</b> {company_id}",
                     f"🆔 <b>معرّف الفحص:</b> <code>{run_id}</code>",
                     f"👤 <b>المعتمد:</b> {user_name} (ID: <code>{user_id}</code>)",
                     f"📊 <b>العدد المُنشأ:</b> <b>{created} موظف(ين)</b>",

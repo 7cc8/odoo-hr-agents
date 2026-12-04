@@ -14,6 +14,7 @@ from odoo_config_manager import (
     test_odoo_connection as _test_odoo_connection,
 )
 from letter_service import SUPPORTED_LETTER_TYPES
+from odoo_readonly_repository import OdooReadonlyRepository
 
 from bot.client import (
     TelegramBotClient,
@@ -37,6 +38,7 @@ from bot.client import (
 )
 from bot.keyboards import get_main_menu_keyboard, get_templates_menu_keyboard, TEMPLATES_CATALOG
 from bot.domain_wizards import (
+    employee_picker_draft, odoo_wizard_state,
     prompt_leave_type_selection,
     show_employee_leaves_balance,
     show_employee_attendance_card,
@@ -112,6 +114,7 @@ def show_odoo_settings_card(bot: TelegramBotClient, chat_id: int | str, message_
                 {"text": "🏢 تصفح الشركات والفروع", "callback_data": "menu:show_companies"},
                 {"text": "🔄 ولّد قوالب لهذه القاعدة", "callback_data": "odoo:regen_templates"},
             ],
+            [{"text": "قدرات القراءة في Odoo", "callback_data": "menu:odoo_capabilities"}],
             [
                 {"text": "🔙 عُد للقائمة الرئيسية", "callback_data": "menu:main"},
             ]
@@ -121,6 +124,46 @@ def show_odoo_settings_card(bot: TelegramBotClient, chat_id: int | str, message_
         bot.edit_message_text(chat_id, message_id, text, reply_markup=kb)
     else:
         bot.send_message(chat_id, text, reply_markup=kb)
+
+
+def show_odoo_capabilities(bot, chat_id, user_id):
+    from dataclasses import replace
+
+    from execution_control import check_execution, execution_scope
+    from fahas_service import FahasSecurityError, get_fahas_service
+    from odoo_capability_service import _RPC_FAILURES
+    from odoo_config_manager import (
+        OdooConnectionScopeError,
+        resolve_odoo_connection,
+        use_odoo_scope,
+    )
+    from odoo_readonly_repository import OdooReadonlyRepositoryError
+
+    if str(chat_id) != str(user_id):
+        bot.send_message(chat_id, "يمكن عرض القدرات في المحادثة الخاصة فقط.")
+        return
+    fahas = get_fahas_service()
+    try:
+        with execution_scope():
+            scope = resolve_odoo_connection()
+            if scope.company_id is None:
+                company = fahas.get_repository(scope.connection_id).get_default_company().get("id")
+                scope = replace(scope, company_id=company)
+            with use_odoo_scope(scope):
+                result = fahas.list_odoo_capabilities()
+            check_execution()
+    except (*_RPC_FAILURES, FahasSecurityError, OdooConnectionScopeError, OdooReadonlyRepositoryError):
+        bot.send_message(chat_id, "تعذّر فحص قدرات اتصال Odoo الحالي.")
+        return
+
+    labels = {"available": "متاح", "permission_denied": "مقيد بالصلاحية", "schema_drift": "يتطلب إعادة التحقق",
+              "schema_incompatible": "مخطط غير متوافق", "introspection_restricted": "المخطط محجوب"}
+    if result["status"] != "available":
+        bot.send_message(chat_id, f"قدرات Odoo: {labels.get(result['status'], 'تعذّر الفحص')}.")
+        return
+    lines = [f"قدرات القراءة للمنشأة {scope.company_id}"]
+    lines.extend(f"• {item['model']} — {labels.get(item['status'], 'غير متاح')}" for item in result["items"])
+    bot.send_message(chat_id, "\n".join(lines))
 
 
 def show_companies_branches(bot: TelegramBotClient, chat_id: int | str, message_id: Optional[int] = None) -> None:
@@ -344,17 +387,25 @@ def handle_wizard_employee_selection(
     emp_id: int,
 ) -> None:
     """Dispatches interactive employee selection from disambiguation button click."""
+    wizard = employee_picker_draft(chat_id, wiz_type)
+    if (not wizard or wizard.get("user_id") != str(user_id)
+            or wizard.get("candidate_picker") != wiz_type
+            or emp_id not in wizard.get("candidate_ids", [])):
+        bot.send_message(chat_id, "انتهت صلاحية اختيار الموظف. أعد البحث من القائمة.")
+        return
+    wizard.pop("candidate_ids")
+
     if wiz_type == "leave_bal":
         ACTIVE_LEAVE_WIZARDS.pop(str(chat_id), None)
         show_employee_leaves_balance(bot, chat_id, emp_id)
 
     elif wiz_type == "leave_req":
-        ACTIVE_LEAVE_WIZARDS[str(chat_id)] = {
-            "mode": "request",
-            "step": "type",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_LEAVE_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="request",
+            step="type",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_leave_type_selection(bot, chat_id, emp_id)
 
     elif wiz_type == "attend_sum":
@@ -365,6 +416,7 @@ def handle_wizard_employee_selection(
         ACTIVE_ATTENDANCE_WIZARDS.pop(str(chat_id), None)
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_in",
+            "odoo_target": odoo_wizard_state()["odoo_target"],
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -384,6 +436,7 @@ def handle_wizard_employee_selection(
         ACTIVE_ATTENDANCE_WIZARDS.pop(str(chat_id), None)
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_out",
+            "odoo_target": odoo_wizard_state()["odoo_target"],
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -400,12 +453,12 @@ def handle_wizard_employee_selection(
         log_telegram_audit(user_id, chat_id, "attendance_checkout_confirm_requested", {"employee_id": emp_id})
 
     elif wiz_type == "attend_overtime":
-        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {
-            "mode": "overtime",
-            "step": "times",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="overtime",
+            step="times",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"⏱️ <b>تحديد تاريخ وساعات الدوام للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -415,17 +468,12 @@ def handle_wizard_employee_selection(
         )
         bot.send_message(chat_id, prompt_text)
 
-    elif wiz_type == "disc_sum":
-        ACTIVE_DISCIPLINARY_WIZARDS.pop(str(chat_id), None)
-        show_employee_disciplinary_card(bot, chat_id, emp_id)
-
-    elif wiz_type == "disc_act":
-        ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = {
-            "mode": "action",
-            "step": "details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+    elif wiz_type in {"disc_sum", "disc_act"}:
+        if wiz_type == "disc_sum":
+            ACTIVE_DISCIPLINARY_WIZARDS.pop(str(chat_id), None)
+            show_employee_disciplinary_card(bot, chat_id, emp_id)
+            return
+        wizard.update(mode="action", step="details", employee_id=emp_id)
         prompt_text = (
             f"📝 <b>بيانات الجزاء التأديبي للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -441,11 +489,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "eos_calc":
-        ACTIVE_EOS_WIZARDS[str(chat_id)] = {
-            "mode": "calc_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_EOS_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="calc_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"💼 <b>بيانات تسوية نهاية الخدمة للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -462,11 +510,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "gr_act":
-        ACTIVE_GR_WIZARDS[str(chat_id)] = {
-            "mode": "gr_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_GR_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="gr_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"🏛️ <b>بيانات المعاملة الحكومية للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -477,11 +525,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "appraisal_act":
-        ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = {
-            "mode": "appraisal_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="appraisal_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"🌟 <b>بيانات تقييم الموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -492,11 +540,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "loan_act":
-        ACTIVE_LOAN_WIZARDS[str(chat_id)] = {
-            "mode": "loan_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_LOAN_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="loan_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"💳 <b>بيانات طلب السلفة للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -507,11 +555,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "contract_act":
-        ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = {
-            "mode": "contract_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="contract_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"📄 <b>بيانات العقد الجديد للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -524,11 +572,11 @@ def handle_wizard_employee_selection(
         bot.send_message(chat_id, prompt_text, reply_markup=cancel_kb)
 
     elif wiz_type == "payroll_act":
-        ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = {
-            "mode": "payroll_details",
-            "employee_id": emp_id,
-            "user_id": str(user_id),
-        }
+        ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = odoo_wizard_state(
+            mode="payroll_details",
+            employee_id=emp_id,
+            user_id=str(user_id),
+        )
         prompt_text = (
             f"💰 <b>بيانات مسير الرواتب للموظف #{emp_id}:</b>\n"
             f"────────────────────\n"
@@ -541,10 +589,7 @@ def handle_wizard_employee_selection(
 
     elif wiz_type == "letter_query":
         ACTIVE_LETTER_WIZARDS.pop(str(chat_id), None)
-        cfg = get_active_odoo_config()
-        repo = OdooReadonlyRepository(
-            url=cfg.get("url"), db=cfg.get("db"), username=cfg.get("username"), api_key=cfg.get("api_key") or cfg.get("password")
-        )
+        repo = OdooReadonlyRepository()
         letters = repo.get_employee_approval_requests(emp_id)
         if not letters:
             bot.send_message(chat_id, f"ℹ️ لا توجد خطابات أو طلبات موافقة مسجلة للموظف #{emp_id}.")
@@ -587,10 +632,7 @@ def handle_wizard_employee_selection(
 
     elif wiz_type == "expense_query":
         ACTIVE_EXPENSE_WIZARDS.pop(str(chat_id), None)
-        cfg = get_active_odoo_config()
-        repo = OdooReadonlyRepository(
-            url=cfg.get("url"), db=cfg.get("db"), username=cfg.get("username"), api_key=cfg.get("api_key") or cfg.get("password")
-        )
+        repo = OdooReadonlyRepository()
         expenses = repo.get_hr_expenses(employee_id=emp_id)
         if not expenses:
             bot.send_message(chat_id, f"ℹ️ لا توجد مصروفات أو عهد مسجلة للموظف #{emp_id}.")

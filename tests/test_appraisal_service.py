@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -174,8 +175,10 @@ class TestAppraisalService(unittest.TestCase):
         self.assertIn("تثبيت الموظف", res.recommendation_ar)
         self.assertTrue(res.approval_token.startswith("APR-"))
 
-    def test_probation_appraisal_fail_article_53(self):
+    @patch("appraisal_service.date", wraps=date)
+    def test_probation_appraisal_fail_article_53(self, appraisal_date):
         """رسوب فترة التجربة: النتيجة < 70% توصي بإنهاء العقد م/53 أو التمديد حتى 180 يوماً."""
+        appraisal_date.today.return_value = date(2026, 10, 1)
         self.mock_repo.get_employee.return_value = {
             "id": 10,
             "name": "أحمد الشهري",

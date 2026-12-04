@@ -127,6 +127,7 @@ def format_writer_notification(result: Dict[str, Any]) -> str:
     created_count = counts.get("created", 0)
     failed_count = counts.get("failed", 0)
     uncertain_count = counts.get("outcome_uncertain", 0)
+    confirmed_count = sum(row.get("status") == "created" and row.get("verified") is True for row in rows)
 
     lines = [
         "<b>🔔 إشعار نظام أتمتة الموارد البشرية (Odoo HR)</b>",
@@ -137,7 +138,8 @@ def format_writer_notification(result: Dict[str, Any]) -> str:
         f"⏱️ <b>وقت الانتهاء:</b> {footer.get('finished_at', 'الآن')}",
         "────────────────────",
         f"📊 <b>النتائج:</b>",
-        f"  • تم الإنشاء بنجاح: <b>{created_count}</b>",
+        f"  • أقرّ Odoo الإنشاء: <b>{created_count}</b>",
+        f"  • آثار ثبت تطابقها: <b>{confirmed_count}</b>",
     ]
     if failed_count:
         lines.append(f"  • فشل الإنشاء: <b>{failed_count}</b>")
@@ -159,6 +161,6 @@ def format_writer_notification(result: Dict[str, Any]) -> str:
             lines.append(f"  <i>... و {len(created_employees) - 15} موظفين إضافيين.</i>")
 
     lines.append("────────────────────")
-    lines.append("🛡️ <i>تم التحقق المباشر وسجل التدقيق محفوظ محلياً.</i>")
+    lines.append("🛡️ <i>راجع سجل التنفيذ للاطلاع على نتيجة التحقق لكل صف.</i>")
 
     return "\n".join(lines)

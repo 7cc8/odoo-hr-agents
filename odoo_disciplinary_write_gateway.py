@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import xmlrpc.client
+from execution_control import controlled_rpc_proxy, external_call
 from datetime import datetime, date
 from typing import Any, Dict, List, Optional
 
@@ -31,12 +31,12 @@ class OdooDisciplinaryWriteGateway:
         self.db = db
         self.login = username
         self._password = password
-        self._common = common or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        self._models = models or xmlrpc.client.ServerProxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
-        self.uid = self._common.authenticate(self.db, username, password, {})
+        self._common = common or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
+        self._models = models or controlled_rpc_proxy(f"{self.url}/xmlrpc/2/object", allow_none=True)
+        self.uid = external_call(self._common.authenticate, self.db, username, password, {})
         if not self.uid:
             raise DisciplinaryWriteGatewayError("فشل مصادقة بوابة كتابة الجزاءات في Odoo.")
-        self._version = self._common.version()
+        self._version = external_call(self._common.version)
 
     @staticmethod
     def _check_environment(db: str) -> None:
@@ -52,8 +52,9 @@ class OdooDisciplinaryWriteGateway:
         if method not in _ALLOWED_METHODS:
             raise DisciplinaryWriteGatewayError(f"الإجراء '{method}' غير مصرح به عبر بوابة الجزاءات.")
         self._check_environment(self.db)
-        return self._models.execute_kw(
-            self.db, self.uid, self._password, model, method, args, kwargs or {}
+        return external_call(
+            self._models.execute_kw, self.db, self.uid, self._password, model, method,
+            args, kwargs or {}, write=method in {"create", "write"},
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -81,6 +82,8 @@ class OdooDisciplinaryWriteGateway:
         action_details: Optional[str] = None,
         action_type_id: Optional[int] = None,
         state: str = "draft",  # "draft", "explain", "submitted", "action"
+        *,
+        company_id: Optional[int] = None
     ) -> int:
         """
         إنشاء سجل جزاء تأديبي جديد في Odoo لموديل disciplinary.action.
@@ -113,7 +116,8 @@ class OdooDisciplinaryWriteGateway:
         if action_type_id:
             vals["action_type_id"] = action_type_id
 
-        created_id = self._call(DISCIPLINARY_ACTION_MODEL, "create", [vals])
+        options = {"context": {"allowed_company_ids": [company_id]}} if company_id is not None else None
+        created_id = self._call(DISCIPLINARY_ACTION_MODEL, "create", [vals], options)
         if isinstance(created_id, list):
             raise DisciplinaryWriteGatewayError("أرجعت Odoo قائمة بدلاً من معرّف سجل منفرد.")
         return int(created_id)
@@ -121,7 +125,9 @@ class OdooDisciplinaryWriteGateway:
     def read_disciplinary_action(
         self,
         action_id: int,
-        fields: Optional[List[str]] = None
+        fields: Optional[List[str]] = None,
+        *,
+        company_id: Optional[int] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         قراءة سجل جزاء تأديبي من Odoo لأغراض التحقق المستقل (Readback Verification).
@@ -133,11 +139,14 @@ class OdooDisciplinaryWriteGateway:
             "discipline_reason", "category_type", "number_of_days", "amount",
             "occurrence", "state", "explanation"
         ]
+        options: Dict[str, Any] = {"fields": read_fields}
+        if company_id is not None:
+            options["context"] = {"allowed_company_ids": [company_id]}
         res = self._call(
             DISCIPLINARY_ACTION_MODEL,
             "read",
             [[action_id]],
-            {"fields": read_fields}
+            options
         )
         if res and isinstance(res, list) and len(res) > 0:
             return res[0]

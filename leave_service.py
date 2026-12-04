@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+from execution_control import execution_scope
+
 import os
 import json
 import uuid
@@ -20,7 +23,9 @@ from dataclasses import dataclass, field, asdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_leave_write_gateway import OdooLeaveWriteGateway
 from saudi_labor_law_rules import (
     calculate_annual_leave_entitlement,
@@ -89,13 +94,13 @@ class LeaveExecutionResult:
     request_date_from: str
     request_date_to: str
     state: str
-    readback_verified: bool
+    readback_verified: bool | None
     message_ar: str
     audit_logged: bool
+    execution_status: str | None = None
 
 
 class LeaveService:
-    _shared_pending_approvals: Dict[str, Dict[str, Any]] = {}
 
     @classmethod
     def _load_persisted_approvals(cls, filepath: str = PENDING_APPROVALS_FILE) -> Dict[str, Dict[str, Any]]:
@@ -112,14 +117,10 @@ class LeaveService:
 
     @classmethod
     def _save_persisted_approvals(cls, approvals: Dict[str, Dict[str, Any]], filepath: str = PENDING_APPROVALS_FILE) -> None:
-        try:
-            os.makedirs(os.path.dirname(filepath), exist_ok=True)
-            temp_file = f"{filepath}.tmp.{os.getpid()}"
-            with open(temp_file, "w", encoding="utf-8") as f:
-                json.dump(approvals, f, ensure_ascii=False, indent=2)
-            os.replace(temp_file, filepath)
-        except Exception:
-            pass
+        from pathlib import Path
+        from approval_plan_schema import write_approval_json
+
+        write_approval_json(Path(filepath), approvals)
 
     def __init__(
         self,
@@ -133,12 +134,7 @@ class LeaveService:
         self.audit_log_path = audit_log_path or AUDIT_LOG_FILE
         self.pending_approvals_path = pending_approvals_path or PENDING_APPROVALS_FILE
         
-        # مزامنة الموافقات المعلقة من الملف إلى الذاكرة المشتركة
-        if not LeaveService._shared_pending_approvals and os.path.exists(self.pending_approvals_path):
-            disk = LeaveService._load_persisted_approvals(self.pending_approvals_path)
-            LeaveService._shared_pending_approvals.update(disk)
 
-        self._pending_approvals: Dict[str, Dict[str, Any]] = LeaveService._shared_pending_approvals
 
     def get_leave_types(self) -> List[LeaveTypeInfo]:
         """جلب جميع أنواع الإجازات المتاحة في أودو"""
@@ -322,7 +318,8 @@ class LeaveService:
         token = ""
         if is_valid:
             token = f"LEAVE-{uuid.uuid4().hex[:8].upper()}"
-            self._pending_approvals[token] = {
+            payload = {
+                **approval_binding(self.readonly_repo),
                 "employee_id": employee_id,
                 "employee_name": summary.employee_name,
                 "holiday_status_id": holiday_status_id,
@@ -333,7 +330,13 @@ class LeaveService:
                 "reason": reason,
                 "created_at": datetime.now().isoformat(),
             }
-            LeaveService._save_persisted_approvals(self._pending_approvals, self.pending_approvals_path)
+            from pathlib import Path
+            from approval_plan_schema import _plan_lock
+
+            with _plan_lock(Path(self.pending_approvals_path)):
+                approvals = self._load_persisted_approvals(self.pending_approvals_path)
+                approvals[token] = payload
+                self._save_persisted_approvals(approvals, self.pending_approvals_path)
 
         return LeaveDryRunResult(
             is_valid=is_valid,
@@ -355,6 +358,7 @@ class LeaveService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def apply_leave_request(
         self,
         approval_token: str,
@@ -379,13 +383,15 @@ class LeaveService:
                 audit_logged=False
             )
 
-        if approval_token not in self._pending_approvals:
-            # محاولة قراءة الموافقات المعلقة من الملف في حال تمت الإضافة عبر مسار آخر
-            disk = LeaveService._load_persisted_approvals(self.pending_approvals_path)
-            if approval_token in disk:
-                self._pending_approvals.update(disk)
+        from pathlib import Path
+        from approval_plan_schema import _plan_lock
 
-        if approval_token not in self._pending_approvals:
+        with _plan_lock(Path(self.pending_approvals_path)):
+            approvals = self._load_persisted_approvals(self.pending_approvals_path)
+            payload = take_connection_approval(approvals, approval_token, self.readonly_repo)
+            if payload is not None:
+                self._save_persisted_approvals(approvals, self.pending_approvals_path)
+        if not payload:
             return LeaveExecutionResult(
                 success=False,
                 leave_id=None,
@@ -401,8 +407,6 @@ class LeaveService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token)
-        LeaveService._save_persisted_approvals(self._pending_approvals, self.pending_approvals_path)
         emp_id = payload["employee_id"]
         status_id = payload["holiday_status_id"]
         date_from = payload["request_date_from"]
@@ -424,15 +428,13 @@ class LeaveService:
             "payslip_state": "normal",
         }
 
-        # إنشاء السجل في Odoo
-        created_id = self.write_gateway.create_leave(vals)
-
-        # قراءة تحقق مستقلة (Readback Verification)
-        readback = self.write_gateway.read_leave(
-            leave_id=created_id,
-            fields=["id", "employee_id", "holiday_status_id", "number_of_days", "state"]
+        expected = {key: vals[key] for key in (
+            "employee_id", "holiday_status_id", "request_date_from", "request_date_to", "number_of_days",
+        )}
+        created_id, evidence, readback = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.create_leave(vals),
+            self.write_gateway.read_leave, expected, extra_fields=("state",),
         )
-        readback_ok = bool(readback and readback.get("id") == created_id)
 
         # تسجيل الحدث في سجل التدقيق
         audit_entry = {
@@ -444,14 +446,13 @@ class LeaveService:
             "number_of_days": days,
             "request_date_from": date_from,
             "request_date_to": date_to,
-            "approval_token": approval_token,
-            "readback_verified": readback_ok,
-            "status": readback.get("state") if readback else "unknown"
+            **evidence,
+            "state": readback.get("state")
         }
-        self._write_audit_log(audit_entry)
+        audit_logged = self._write_audit_log(audit_entry)
 
         return LeaveExecutionResult(
-            success=True,
+            success=evidence["readback_verified"] is True,
             leave_id=created_id,
             employee_id=emp_id,
             employee_name=payload["employee_name"],
@@ -459,17 +460,22 @@ class LeaveService:
             number_of_days=days,
             request_date_from=date_from,
             request_date_to=date_to,
-            state=readback.get("state", "confirm") if readback else "confirm",
-            readback_verified=readback_ok,
-            message_ar=f"تم تسجيل طلب الإجازة بنجاح في أودو برقم معرّف #{created_id}.",
-            audit_logged=True
+            state=readback.get("state") or "unknown",
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم تسجيل طلب الإجازة بنجاح في أودو برقم معرّف #{created_id}."),
+            audit_logged=audit_logged
         )
 
-    def _write_audit_log(self, entry: Dict[str, Any]) -> None:
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
         try:
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+
+                entry = {**entry, **scoped_specialist_audit_metadata(self.readonly_repo)}
+                f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
+            return True
         except Exception as e:
-            # Audit failure shouldn't silently crash the business loop but must be printed
-            print(f"[AUDIT ERROR] Failed to write leave audit log: {e}")
+            print(f"[AUDIT ERROR] Failed to write leave audit log: {type(e).__name__}")
+            return False

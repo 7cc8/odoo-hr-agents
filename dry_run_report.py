@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from zipfile import ZIP_DEFLATED, ZipFile
 from xml.sax.saxutils import escape
 
-from parser import ParserError, parse_xlsx
+from parser import ParserError, check_xlsx_size, parse_xlsx
 from validator import Validator
 from odoo_readonly_repository import OdooReadonlyRepository
 
@@ -330,7 +330,29 @@ def build_full_report(
     """Parses, validates, and assembles the report dict. Does NOT write
     any output files and does NOT call create/write/unlink on Odoo.
     Supports both legacy employee import files and all 14 modular/master HR templates."""
+    check_xlsx_size(Path(input_xlsx_path).stat().st_size)
     repository = repository or OdooReadonlyRepository()
+
+    def bind_destination(report):
+        import odoo_readonly_repository
+        from execution_control import ExecutionStopped
+
+        identity = odoo_readonly_repository.approval_connection_identity(repository)
+        if identity is not None:
+            report.setdefault("header", {})["odoo_connection_identity"] = identity
+        try:
+            company_id = repository.get_default_company().get("id")
+        except ExecutionStopped:
+            raise
+        except Exception:
+            company_id = None
+        if type(company_id) is int and company_id > 0:
+            report.setdefault("header", {})["target_company_id"] = company_id
+            if report["header"].get("template_type") not in (None, "legacy_employee", "appraisal"):
+                from writer import prepare_excel_writes
+
+                prepare_excel_writes(report, repository, company_id)
+        return report
 
     # 1. Check if the file is one of the modular/master HR templates
     try:
@@ -356,12 +378,13 @@ def build_full_report(
             or "template_employees" in Path(input_xlsx_path).name.lower()
             or "master_" in Path(input_xlsx_path).name.lower()
         )
-        if is_template and (is_modular_catalog_template or _detect_template_domain(input_xlsx_path) != "employee"):
-            # Other HR domains and modular catalog templates keep the template validator.
-            # Filled official employee import templates fall through to the strict pipeline below.
-            return validate_template_workbook(str(input_xlsx_path), repo=repository)
+        prefers_template = is_template and (
+            is_modular_catalog_template or _detect_template_domain(input_xlsx_path) != "employee"
+        )
     except Exception:
-        pass
+        prefers_template = False
+    if prefers_template:
+        return bind_destination(validate_template_workbook(str(input_xlsx_path), repo=repository))
 
     # 2. Strict employee pipeline (parser + Validator). Its row_hash is what writer.py re-computes.
     try:
@@ -371,12 +394,12 @@ def build_full_report(
         # Only a structural ParserError falls back; any other failure (Odoo, a bug) must surface
         # instead of silently downgrading to the lenient template validator.
         from excel_template_validator import validate_template_workbook
-        return validate_template_workbook(str(input_xlsx_path), repo=repository)
+        return bind_destination(validate_template_workbook(str(input_xlsx_path), repo=repository))
     snapshot = repository.get_live_reference_snapshot()
     validator = Validator(repository)
     validated_rows = validator.validate_rows(parsed_report["rows"])
     repo_info = repository.get_session_info()
-    return build_report_dict(parsed_report, validated_rows, repo_info, snapshot)
+    return bind_destination(build_report_dict(parsed_report, validated_rows, repo_info, snapshot))
 
 
 def write_report_files(report_dict: Dict[str, Any], output_dir: str | Path) -> Dict[str, Path]:
@@ -389,6 +412,9 @@ def write_report_files(report_dict: Dict[str, Any], output_dir: str | Path) -> D
         "xlsx": output_dir / "dry_run_report.xlsx",
     }
 
+    from approval_schema import bind_excel_preview
+
+    bind_excel_preview(report_dict)
     write_json(report_dict, paths["json"])
     write_csv(report_dict, paths["csv"])
     write_xlsx(report_dict, paths["xlsx"])

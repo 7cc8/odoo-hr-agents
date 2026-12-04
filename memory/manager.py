@@ -25,6 +25,12 @@ from memory.types import (
 logger = logging.getLogger("memory.manager")
 
 
+from threading import RLock
+import re
+
+_MEMORY_FILE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
 class MemoryManager:
     """
     مدير الذاكرة الموحد
@@ -38,6 +44,7 @@ class MemoryManager:
     """
     
     _instance: Optional["MemoryManager"] = None
+    _partition_lock = RLock()
 
     @classmethod
     def get_instance(
@@ -47,13 +54,24 @@ class MemoryManager:
         vector_db_type: str = "chroma",
     ) -> "MemoryManager":
         """Singleton accessor for shared memory across all agents and sessions."""
-        if cls._instance is None:
-            cls._instance = cls(
-                storage_dir=storage_dir,
-                use_vector_db=use_vector_db,
-                vector_db_type=vector_db_type,
-            )
-        return cls._instance
+        from seraj_session_manager import private_memory_scope
+
+        with cls._partition_lock:
+            if cls._instance is None:
+                cls._instance = cls(
+                    storage_dir=storage_dir, use_vector_db=use_vector_db,
+                    vector_db_type=vector_db_type,
+                )
+            root = cls._instance
+            partition = private_memory_scope()
+            if partition is None:
+                return root
+            if partition not in root._private_stores:
+                root._private_stores[partition] = cls(
+                    storage_dir=root.storage_dir / "private" / partition,
+                    use_vector_db=root.use_vector_db, vector_db_type=root.vector_db_type,
+                )
+            return root._private_stores[partition]
 
     def __init__(
         self,
@@ -80,6 +98,7 @@ class MemoryManager:
         
         # Working memory (في الذاكرة فقط)
         self._working_memories: Dict[str, WorkingMemory] = {}
+        self._private_stores: Dict[str, MemoryManager] = {}
         
         # Vector DB
         self.use_vector_db = use_vector_db
@@ -415,6 +434,8 @@ class MemoryManager:
     
     def get_episode(self, episode_id: str) -> Optional[Episode]:
         """الحصول على حلقة بالمعرف"""
+        if not _MEMORY_FILE_ID.fullmatch(episode_id):
+            return None
         episode_file = self.episodes_dir / f"{episode_id}.json"
         
         if not episode_file.exists():
@@ -603,6 +624,8 @@ class MemoryManager:
     
     def get_knowledge(self, knowledge_id: str) -> Optional[SemanticKnowledge]:
         """الحصول على معرفة بالمعرف"""
+        if not _MEMORY_FILE_ID.fullmatch(knowledge_id):
+            return None
         knowledge_file = self.semantic_dir / f"{knowledge_id}.json"
         
         if not knowledge_file.exists():
@@ -658,6 +681,8 @@ class MemoryManager:
         language: str = "ar",
     ) -> None:
         """حفظ ملف مستخدم/شركة"""
+        if not _MEMORY_FILE_ID.fullmatch(profile_id):
+            raise ValueError("Invalid memory profile identifier.")
         profile = UserProfile(
             profile_id=profile_id,
             profile_type=profile_type,
@@ -673,6 +698,8 @@ class MemoryManager:
     
     def get_profile(self, profile_id: str) -> Optional[UserProfile]:
         """الحصول على ملف المستخدم"""
+        if not _MEMORY_FILE_ID.fullmatch(profile_id):
+            return None
         profile_file = self.profiles_dir / f"{profile_id}.json"
         
         if not profile_file.exists():

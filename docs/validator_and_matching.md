@@ -1,5 +1,7 @@
 # دليل الـ validator وموفّق (مضبوط على الكود)
 
+> This guide describes deterministic Excel validation and matching. Any write also requires the current authenticated, scoped preview and approval flow. A match recommendation grants no execution permission. See the [runtime reference](RUNTIME_ARCHITECTURE.md).
+
 > كل ما في هذا الملف مأخوذ من الكود نفسه (`validator.py` و`failure_codes.py` و`matching_thresholds.py`
 > و`musleh_service.py` و`agents/muwaffaq_agent.py`) وليس من وصف عام. ما لا يفعله النظام مذكور صراحة.
 > إذا تغيّر الكود فحدّث هذا الملف؛ الاختبار `tests/test_failure_code_status_consistency.py` يحرس تطابق الأكواد والحالات.
@@ -104,7 +106,7 @@
 القرار: ≥ 0.90 → `ACCEPT_MATCH`، ≥ 0.70 → `PROPOSE_MATCH`، يوجد مرشح لكن دون 0.70 → `REQUEST_REVIEW`،
 لا مرشح ≥ 0.60 → `REJECT_NO_MATCH`. الثابت `MUWAFFAQ_LOW_CONFIDENCE` (0.50) معرَّف ولا يُقرأ في القرار.
 
-**أين يُستخدم:** عقدة `muwaffaq_match` في رسم LangGraph، و`agents/seraj_meta_agent.py`، وسكربت النشر والاختبارات.
+**أين يُستخدم:** `agents/seraj_meta_agent.py`، والاختبارات. رسم LangGraph مرجع تاريخي في الأرشيف.
 **لا** يستدعيه الويب ولا مسار Excel.
 وقسم «موفّق» داخل `musleh_service.py` (`muwaffaq_report`) هو كود `difflib` خاص بالخدمة، وليس هذا الوكيل.
 

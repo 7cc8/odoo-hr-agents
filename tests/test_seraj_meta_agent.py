@@ -27,8 +27,12 @@ class TestSerajMetaAgentPipeline:
         assert AgentType.SIJIL in self.seraj.agent_capabilities
         assert AgentType.MUSLEH in self.seraj.agent_capabilities
 
-    def test_query_orchestration_fahas(self):
+    def test_query_orchestration_fahas(self, monkeypatch):
         """Verifies query requests route to FahasAgent and execute successfully."""
+        repo = MagicMock()
+        repo.get_company_ids.return_value = [1]
+        repo._models.execute_kw.return_value = 4
+        monkeypatch.setattr("odoo_agent_tools._get_repository", lambda *a: repo)
         res = self.seraj.orchestrate({
             "query": "كم عدد الموظفين في الشركة؟",
             "context": {"company_id": 1}

@@ -82,6 +82,13 @@ class CheckpointManager:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @staticmethod
+    def _storage_operation_id(operation_id: str) -> str:
+        from seraj_session_manager import private_memory_scope
+
+        scope = private_memory_scope()
+        return f"{scope}:{operation_id}" if scope is not None else operation_id
+
     def save_checkpoint(
         self,
         operation_id: str,
@@ -102,7 +109,7 @@ class CheckpointManager:
                     INSERT INTO checkpoints (checkpoint_id, operation_id, chat_id, agent_name, turn_number, state_json, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (chk_id, operation_id, chat_id, agent_name, turn_number, state_str, now_iso)
+                    (chk_id, self._storage_operation_id(operation_id), chat_id, agent_name, turn_number, state_str, now_iso)
                 )
                 conn.commit()
             return chk_id
@@ -122,7 +129,7 @@ class CheckpointManager:
                     WHERE operation_id = ?
                     ORDER BY id ASC
                     """,
-                    (operation_id,)
+                    (self._storage_operation_id(operation_id),)
                 )
                 rows = cur.fetchall()
                 result = []
@@ -134,7 +141,7 @@ class CheckpointManager:
                         pass
                     result.append({
                         "checkpoint_id": r["checkpoint_id"],
-                        "operation_id": r["operation_id"],
+                        "operation_id": operation_id,
                         "chat_id": r["chat_id"],
                         "agent_name": r["agent_name"],
                         "turn_number": r["turn_number"],

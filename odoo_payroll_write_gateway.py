@@ -18,8 +18,8 @@
 from __future__ import annotations
 
 import os
-import xmlrpc.client
-from datetime import date
+from odoo_write_gateway import require_created_record_id, require_update_acknowledgement
+from execution_control import ExecutionStopped, check_execution, controlled_rpc_proxy, external_call
 from typing import Any, Dict, List, Optional
 
 PAYSLIP_MODEL = "hr.payslip"
@@ -34,7 +34,13 @@ ALLOWED_PAYROLL_MODELS = {
     PAYSLIP_INPUT_MODEL,
 }
 
-from environment_policy import ALLOWED_TEST_DBS, ALLOWED_DEV_DBS
+ALLOWED_PAYROLL_METHODS = frozenset({
+    "create",
+    "write",
+    "read",
+})
+
+from environment_policy import ALLOWED_DEV_DBS, ALLOWED_TEST_DBS, require_allowed_write_db
 
 
 class PayrollEnvironmentGuardError(Exception):
@@ -62,7 +68,8 @@ class OdooPayrollWriteGateway:
         models: Optional[Any] = None,
     ):
         self.url = (url or os.environ.get("ODOO_URL", "")).rstrip("/")
-        self.db = db or os.environ.get("ODOO_DB", "")
+        raw_db = os.environ.get("ODOO_DB", "") if db is None else db
+        self.db = raw_db.strip() if isinstance(raw_db, str) else ""
         self.username = username or os.environ.get("ODOO_USERNAME", "")
         self.password = password or os.environ.get("ODOO_PASSWORD", "") or os.environ.get("ODOO_API_KEY", "")
 
@@ -73,47 +80,46 @@ class OdooPayrollWriteGateway:
         self._models = models
 
     def _check_environment_guard(self) -> None:
-        db_clean = (self.db or "").strip().lower()
-        if not db_clean:
-            raise PayrollEnvironmentGuardError("لم يتم تحديد اسم قاعدة بيانات Odoo.")
-
-        if db_clean in ALLOWED_TEST_DBS:
-            return
-
-        for prefix in ALLOWED_DEV_DBS:
-            if prefix in db_clean:
-                return
-
-        raise PayrollEnvironmentGuardError(
-            f"قاعدة البيانات '{self.db}' غير مصرح بالكتابة فيها. "
-            f"يقتصر التعديل على القواعد التجريبية المعتمدة."
+        require_allowed_write_db(
+            self.db,
+            PayrollEnvironmentGuardError,
+            allowed_dbs=ALLOWED_TEST_DBS | ALLOWED_DEV_DBS,
         )
 
     def _get_connection(self) -> tuple[int, Any]:
+        self._check_environment_guard()
+        check_execution()
         if self._uid is not None and self._models is not None:
             return self._uid, self._models
 
         try:
             if self._common is None:
-                self._common = xmlrpc.client.ServerProxy(
+                self._common = controlled_rpc_proxy(
                     f"{self.url}/xmlrpc/2/common",
                     allow_none=True
                 )
 
-            uid = self._common.authenticate(self.db, self.username, self.password, {})
+            uid = external_call(
+                self._common.authenticate,
+                self.db,
+                self.username,
+                self.password,
+                {},
+                write=False,
+            )
             if not uid:
                 raise PayrollWriteGatewayError("فشل تسجيل الدخول والتوثيق مع Odoo لمسيرات الرواتب.")
             self._uid = uid
 
             if self._models is None:
-                self._models = xmlrpc.client.ServerProxy(
+                self._models = controlled_rpc_proxy(
                     f"{self.url}/xmlrpc/2/object",
                     allow_none=True
                 )
 
             return self._uid, self._models
         except Exception as exc:
-            if isinstance(exc, (PayrollEnvironmentGuardError, PayrollWriteGatewayError)):
+            if isinstance(exc, (ExecutionStopped, PayrollEnvironmentGuardError, PayrollWriteGatewayError)):
                 raise
             raise PayrollWriteGatewayError(f"خطأ في الاتصال مع Odoo: {exc}") from exc
 
@@ -129,11 +135,27 @@ class OdooPayrollWriteGateway:
                 f"العملية '{method}' محظورة قطعياً في بوابة الرواتب لحماية السجلات المالية والمحاسبية."
             )
 
+        if method not in ALLOWED_PAYROLL_METHODS:
+            raise PayrollWriteGatewayError(
+                f"الإجراء '{method}' غير مصرح به في بوابة مسيرات الرواتب."
+            )
+
+        check_execution()
         uid, models = self._get_connection()
-        kwargs = kwargs or {}
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        kwargs = dict(kwargs or {})
+        if scope is not None and scope.company_id is not None:
+            kwargs["context"] = {**kwargs.get("context", {}), "allowed_company_ids": [scope.company_id]}
 
         try:
-            return models.execute_kw(self.db, uid, self.password, model, method, args, kwargs)
+            return external_call(
+                models.execute_kw, self.db, uid, self.password, model, method, args, kwargs,
+                write=method not in {"read", "search_read", "fields_get"},
+            )
+        except ExecutionStopped:
+            raise
         except Exception as exc:
             raise PayrollWriteGatewayError(f"فشل استدعاء {model}.{method}: {exc}") from exc
 
@@ -154,8 +176,10 @@ class OdooPayrollWriteGateway:
         """
         إنشاء قسيمة راتب (hr.payslip) جديدة لموظف في Odoo.
         """
-        if not employee_id:
-            raise PayrollWriteGatewayError("معرّف الموظف إلزامي لإنشاء قسيمة الراتب.")
+        if type(employee_id) is not int or employee_id <= 0:
+            raise PayrollWriteGatewayError("معرّف الموظف يجب أن يكون رقماً صحيحاً موجباً لإنشاء قسيمة الراتب.")
+        if struct_id is not None and (type(struct_id) is not int or struct_id <= 0):
+            raise PayrollWriteGatewayError("معرّف هيكل الراتب يجب أن يكون رقماً صحيحاً موجباً.")
         if not date_from or not date_to:
             raise PayrollWriteGatewayError("تاريخ بداية ونهاية مسير الراتب إلزاميان.")
 
@@ -174,22 +198,20 @@ class OdooPayrollWriteGateway:
             "state": state,
         }
 
-        if struct_id:
+        if struct_id is not None:
             vals["struct_id"] = struct_id
 
         created_id = self._call(PAYSLIP_MODEL, "create", [vals])
-        if isinstance(created_id, list):
-            raise PayrollWriteGatewayError("أرجعت Odoo قائمة بدلاً من معرّف سجل قسيمة منفرد.")
-        return int(created_id)
+        return require_created_record_id(created_id)
 
     def update_payslip_state(self, payslip_id: int, state: str) -> bool:
         """
         تحديث حالة قسيمة الراتب (draft, verify, done, cancel).
         """
-        if not payslip_id:
-            raise PayrollWriteGatewayError("معرّف قسيمة الراتب إلزامي.")
+        if type(payslip_id) is not int or payslip_id <= 0:
+            raise PayrollWriteGatewayError("معرّف قسيمة الراتب يجب أن يكون رقماً صحيحاً موجباً.")
         res = self._call(PAYSLIP_MODEL, "write", [[payslip_id], {"state": state}])
-        return bool(res)
+        return require_update_acknowledgement(res)
 
     def read_payslip(
         self,
@@ -199,8 +221,8 @@ class OdooPayrollWriteGateway:
         """
         قراءة سجل قسيمة الراتب من Odoo لأغراض التحقق المستقل (Readback Verification).
         """
-        if not payslip_id:
-            return None
+        if type(payslip_id) is not int or payslip_id <= 0:
+            raise PayrollWriteGatewayError("معرّف قسيمة الراتب يجب أن يكون رقماً صحيحاً موجباً.")
         read_fields = fields or [
             "id", "name", "employee_id", "date_from", "date_to",
             "basic_wage", "gross_wage", "net_wage", "discipline_amount",

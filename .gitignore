@@ -75,8 +75,32 @@ data/
 diagram*.png
 
 .playwright-mcp/
- 
+
 .taste-skill/
 .playwright/
 Skill_Seekers/
+
+# Local static analysis, coverage, and duplication tool caches/reports
+.ruff_cache/
+.mypy_cache/
+.pyrefly_cache/
+.coverage
+coverage.xml
+htmlcov/
+.jscpd/
+jscpd-report.json
+jscpd-scan.json
+
+# Generated code-health & graph runtime/lock artifacts (preserve tracked configs)
+.desloppify/cache/
+.desloppify/*.lock
+scorecard.png
+.gitnexus/lbug*
+.gitnexus/kuzu*
+.gitnexus/*.tmp
+
+# Operational runtime state (never add live data)
+/approvals/plans/
+/memory_store/
+/chroma_db/
 

@@ -15,9 +15,12 @@ from __future__ import annotations
 import json
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
+from contextvars import copy_context
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
+
+from execution_control import ExecutionStopped, check_execution, current_execution, execution_scope
 
 logger = logging.getLogger(__name__)
 
@@ -78,14 +81,6 @@ FinalGuard = Callable[[str, Optional[str]], Optional[str]]
 EventSink = Callable[[str, Dict[str, Any]], None]
 
 
-def _parse_args(raw: Any) -> Dict[str, Any]:
-    try:
-        args = json.loads(raw) if isinstance(raw, str) else raw
-    except Exception:
-        return {}
-    return args if isinstance(args, dict) else {}
-
-
 def _truncate(content: str, limit: int) -> tuple[str, bool]:
     if limit and len(content) > limit:
         note = f"\n…[قُصَّت النتيجة: عُرض {limit} من {len(content)} حرفاً. اطلب حقولاً أقل أو أضف limit]"
@@ -93,17 +88,37 @@ def _truncate(content: str, limit: int) -> tuple[str, bool]:
     return content, False
 
 
+@execution_scope()
+def run_with_tool_budget(invoke: Callable[[], Any], timeout: Optional[float] = 60.0) -> Any:
+    """Apply the same tool deadline and cancellation to model-led and deterministic reads."""
+    def checked():
+        check_execution()
+        return invoke()
+
+    check_execution()
+    if timeout is None:
+        return checked()
+    control = current_execution()
+    assert control is not None
+    with control.tool_budget(timeout) as deadline:
+        future = _TOOL_POOL.submit(copy_context().run, checked)
+        try:
+            return control.wait_for_tool(future, deadline)
+        except ExecutionStopped:
+            future.cancel()
+            raise
+
+
 def _run_one_tool(spec: AgentSpec, execute_tool: ExecuteTool, name: str, args: Dict[str, Any]) -> ToolOutcome:
     try:
-        if spec.tool_timeout_s:
-            return _TOOL_POOL.submit(execute_tool, name, args).result(timeout=spec.tool_timeout_s)
-        return execute_tool(name, args)
-    except FutureTimeout:
-        msg = f"انتهت مهلة الأداة «{name}» ({spec.tool_timeout_s} ث)"
-        return ToolOutcome(json.dumps({"status": "timeout", "error": msg}, ensure_ascii=False), error=msg)
-    except Exception as exc:  # the caller's adapter should classify; this is the safety net
-        msg = f"تعذّر تنفيذ الأداة «{name}»: {exc}"
-        return ToolOutcome(json.dumps({"status": "error", "error": msg}, ensure_ascii=False), error=msg)
+        return run_with_tool_budget(lambda: execute_tool(name, args), spec.tool_timeout_s)
+    except ExecutionStopped:
+        raise
+    except Exception as exc:
+        from agents.tool_registry import tool_failure
+
+        status, msg = tool_failure(exc)
+        return ToolOutcome(json.dumps({"status": status, "error": msg}, ensure_ascii=False), error=msg)
 
 
 def _emit(on_event: Optional[EventSink], kind: str, payload: Dict[str, Any]) -> None:
@@ -115,6 +130,7 @@ def _emit(on_event: Optional[EventSink], kind: str, payload: Dict[str, Any]) -> 
         logger.debug("agent event sink failed", exc_info=True)
 
 
+@execution_scope()
 def run_agent(
     spec: AgentSpec,
     messages: List[Dict[str, Any]],
@@ -123,6 +139,7 @@ def run_agent(
     execute_tool: ExecuteTool,
     final_guard: Optional[FinalGuard] = None,
     on_event: Optional[EventSink] = None,
+    finish_after_tools: Optional[Callable[[], Optional[str]]] = None,
 ) -> AgentRun:
     """Run `spec` until the model answers without asking for a tool, or the turn cap is hit."""
     convo = list(messages)
@@ -130,25 +147,49 @@ def run_agent(
 
     for turn in range(1, spec.max_turns + 1):
         run.turns = turn
-        reply = call_llm(convo, spec.tools_schema)
+        check_execution()
+        try:
+            reply = call_llm(convo, spec.tools_schema)
+        except ExecutionStopped:
+            raise
+        except Exception:
+            if run.last_tool_error is None:
+                raise
+            logger.warning("Model call failed after a rejected or failed tool call")
+            run.status = STATUS_LLM_UNAVAILABLE
+            return run
 
+        check_execution()
         if not reply:
             run.status = STATUS_LLM_UNAVAILABLE
             return run
-        if isinstance(reply, str):  # plain-text models and test doubles
-            run.status, run.answer = STATUS_ANSWERED, reply
-            return run
+        if isinstance(reply, str):
+            reply = {"content": reply}
 
         run.provider = reply.get("_provider_used")
         run.model = reply.get("_model_used")
         tool_calls = reply.get("tool_calls")
         content = reply.get("content") or ""
 
+        if tool_calls is not None and (
+            not isinstance(tool_calls, list) or any(
+                not isinstance(call, dict) or not isinstance(call.get("function"), dict)
+                or not isinstance(call["function"].get("name"), str)
+                or not call["function"]["name"].strip()
+                for call in tool_calls
+            )
+        ):
+            run.last_tool_error = "تعذر إتمام الطلب بسبب استجابة أدوات غير صالحة."
+            run.status = STATUS_LLM_UNAVAILABLE
+            _emit(on_event, "malformed_tool_calls", {"agent": spec.name, "turn": turn})
+            return run
+
         if not tool_calls:
             if final_guard is not None:
                 guarded = final_guard(content, run.last_tool_error)
                 if guarded is not None:
                     content = guarded
+            check_execution()
             run.status, run.answer = STATUS_ANSWERED, content
             return run
 
@@ -159,13 +200,22 @@ def run_agent(
         convo.append(assistant_turn)
 
         for tc in tool_calls:
+            check_execution()
             call_id = tc.get("id") or "call_1"
             func = tc.get("function") or {}
             name = func.get("name", "")
-            args = _parse_args(func.get("arguments", "{}"))
+            from agents.tool_registry import InvalidToolArguments, parse_tool_arguments, tool_failure
 
             started = time.monotonic()
-            outcome = _run_one_tool(spec, execute_tool, name, args)
+            args = {}
+            try:
+                args = parse_tool_arguments(func.get("arguments", {}))
+            except InvalidToolArguments as exc:
+                status, msg = tool_failure(exc)
+                outcome = ToolOutcome(json.dumps({"status": status, "error": msg}, ensure_ascii=False), error=msg)
+            else:
+                outcome = _run_one_tool(spec, execute_tool, name, args)
+            check_execution()
             seconds = round(time.monotonic() - started, 3)
             body, truncated = _truncate(outcome.content, spec.max_tool_result_chars)
 
@@ -179,6 +229,13 @@ def run_agent(
             _emit(on_event, "tool_call", {"agent": spec.name, "result_preview": outcome.content[:2000], **step.__dict__})
 
             convo.append({"role": "tool", "tool_call_id": call_id, "name": name, "content": body})
+
+        if finish_after_tools is not None:
+            answer = finish_after_tools()
+            if answer is not None:
+                check_execution()
+                run.status, run.answer = STATUS_ANSWERED, answer
+                return run
 
     _emit(on_event, "max_turns", {"agent": spec.name, "turns": run.turns})
     return run

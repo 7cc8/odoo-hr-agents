@@ -64,6 +64,10 @@ def mock_write_gateway():
         "number_of_days": 4.0,
         "state": "confirm"
     }
+    def read_leave(leave_id, fields):
+        values = gw.create_leave.call_args.args[0]
+        return {**values, "id": leave_id, "state": "confirm"}
+    gw.read_leave.side_effect = read_leave
     return gw
 
 

@@ -377,9 +377,16 @@
         const value = data[key]; delete data[key]; return encodeURIComponent(value);
       });
       const url = new URL(path, location.origin);
-      const options = {method: route.method.toUpperCase()};
+      const disciplinary = path.startsWith("/api/disciplinary/");
+      const options = {method: route.method.toUpperCase(), promptAuth: disciplinary};
       if (route.method === "get") url.search = new URLSearchParams(data);
       else { options.headers = {"Content-Type":"application/json"}; options.body = JSON.stringify(data); }
+      if (disciplinary) {
+        const connection = approving ? pending?.connection : data.connection_id;
+        const company = approving ? pending?.company : (data.company_id || scope);
+        if (connection) url.searchParams.set("connection_id", connection);
+        if (company) url.searchParams.set("company_id", company);
+      }
       const response = await apiFetch(url, options);
       if (current !== revision || selectedCompanyId !== scope) return;
       if (!response.ok) {
@@ -400,11 +407,15 @@
         if (path.endsWith("/dry-run") && result.status === "success" && draft?.approval_token && draft.is_valid !== false && draft.can_proceed !== false) {
           const next = routes.find(item => item.path === "/api/" + route.group + "/apply");
           if (next) {
-            pending = {route:next, token:draft.approval_token};
+            pending = {route:next, token:draft.approval_token, connection:data.connection_id, company:data.company_id || scope};
             fields(el("hrApprovalInputs"), next); approval.hidden = false;
           }
         }
         if (approving) { pending = null; approval.hidden = true; }
+        if (["partial","inconclusive"].includes(result.execution_status || result.status)) {
+          notice.textContent = result.message_ar || "راجع نتيجة التنفيذ والتحقق قبل أي محاولة أخرى.";
+          return;
+        }
         if (["error","invalid","failed","warning"].includes(result.status)) {
           notice.textContent = "تعذر إتمام الفحص. راجع التفاصيل."; return;
         }

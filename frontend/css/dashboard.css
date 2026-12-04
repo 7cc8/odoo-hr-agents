@@ -8763,3 +8763,46 @@
   border-inline-start: 3px solid var(--color-cyan, currentColor); border-radius: 2px;
 }
 #dashboardNotice[data-type="error"]:not(:empty) { border-inline-start-color: var(--color-coral); }
+
+/* Odoo capability panel — affectUI token vocabulary mapped to Vantage. */
+.capability-panel {
+  --aui-font: var(--font-arabic);
+  --aui-ink: var(--ink);
+  --aui-muted: var(--muted);
+  --aui-surface: var(--paper-2);
+  --aui-border: var(--rule);
+  --aui-focus: var(--focus);
+  --aui-success: var(--ok);
+  --aui-warning: var(--warn);
+  --aui-danger: var(--bad);
+  --aui-radius: 3px;
+  font-family: var(--aui-font);
+  color: var(--aui-ink);
+}
+.capability-heading { align-items: center; gap: 12px; flex-wrap: wrap; }
+.capability-heading h2 { font-size: 1rem; font-weight: 600; margin: 0 0 4px; }
+.capability-message { min-block-size: 1.4em; margin-block: 10px; }
+.capability-list { padding: 0; margin: 0 0 14px; list-style: none; border-block: 1px solid var(--aui-border); }
+.capability-panel [hidden] { display: none; }
+.capability-list li { padding-block: 10px; }
+.capability-list li + li { border-block-start: 1px solid var(--aui-border); }
+.capability-list summary { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.capability-list summary > :first-child::after { content: " +"; color: var(--aui-muted); }
+.capability-list details[open] summary > :first-child::after { content: " −"; }
+.capability-panel summary { cursor: pointer; padding: 4px; border-radius: var(--aui-radius); }
+.capability-panel summary:focus-visible { outline: 2px solid var(--aui-focus); outline-offset: 2px; }
+.capability-panel code { overflow-wrap: anywhere; unicode-bidi: isolate; }
+.capability-state { font-size: .8rem; color: var(--aui-muted); }
+.capability-state[data-state="available"] { color: var(--aui-success); }
+.capability-state[data-state="schema_drift"] { color: var(--aui-warning); }
+.capability-state[data-state="permission_denied"] { color: var(--aui-danger); }
+.capability-detail { margin: 6px 4px 0; font-size: .83rem; color: var(--aui-muted); }
+.capability-proposal { border-block-start: 1px solid var(--aui-border); padding-block-start: 9px; }
+.capability-form { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 10px; align-items: end; }
+.capability-form label { min-inline-size: 0; }
+.capability-form input, .capability-form select { inline-size: 100%; display: block; margin-block-start: 4px; }
+#capabilities-evidence-text { overflow-wrap: anywhere; white-space: pre-wrap; background: var(--aui-surface); padding: 8px; }
+@media (max-width: 600px) {
+  .capability-form { grid-template-columns: minmax(0, 1fr); }
+  .capability-form button { justify-self: start; }
+}

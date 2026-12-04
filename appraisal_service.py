@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from execution_control import ExecutionStopped, execution_scope
+
 import os
 import json
 import uuid
@@ -20,7 +22,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_appraisal_write_gateway import OdooAppraisalWriteGateway
 from eos_service import detect_employee_nationality
 
@@ -220,6 +224,7 @@ class AppraisalService:
         evaluation_date: Optional[str] = None,
         notes: Optional[str] = None,
         explicit_is_saudi: Optional[bool] = None,
+        state: str = "completed",
     ) -> AppraisalDryRunResult:
         """
         الفحص والتدقيق التجريبي لتقييم الأداء وفق نظام العمل السعودي (المادة 53).
@@ -362,6 +367,8 @@ class AppraisalService:
         if is_valid:
             token = f"APR-{uuid.uuid4().hex[:8].upper()}"
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
+                "_state": state,
                 "employee_id": employee_id,
                 "name": app_title,
                 "start_date": f"{eval_year}-01-01" if not is_probation else h_date_str,
@@ -408,6 +415,7 @@ class AppraisalService:
             can_proceed=is_valid
         )
 
+    @execution_scope()
     def apply_appraisal(
         self,
         approval_token: str,
@@ -432,7 +440,7 @@ class AppraisalService:
                 audit_logged=False
             )
 
-        payload = self._pending_approvals.pop(approval_token, None)
+        payload = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo, expected_state=state)
         if not payload:
             return AppraisalExecutionResult(
                 success=False,
@@ -444,7 +452,7 @@ class AppraisalService:
                 rating_ar="",
                 state="",
                 readback_verified=False,
-                message_ar=f"رمز الموافقة '{approval_token}' غير صالح أو منتهي الصلاحية.",
+                message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية.",
                 audit_logged=False
             )
 
@@ -504,7 +512,8 @@ class AppraisalService:
             }
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets
+                f.write(json.dumps(mask_audit_secrets(audit_entry), ensure_ascii=False) + "\n")
 
             rat_ar = determine_appraisal_rating(payload["final_percentage"])[1]
             msg = (
@@ -525,6 +534,8 @@ class AppraisalService:
                 message_ar=msg,
                 audit_logged=True
             )
+        except ExecutionStopped:
+            raise
         except Exception as e:
             return AppraisalExecutionResult(
                 success=False,

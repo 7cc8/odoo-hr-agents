@@ -248,7 +248,6 @@ HEADER_DICTIONARY: Dict[str, Tuple[str, str]] = {
     "اسم المرشح": ("Candidate Name", "اسم المرشح / Candidate Name"),
     "الوظيفة المتقدم لها": ("Applied Position", "الوظيفة المتقدم لها / Applied Job"),
     "البريد الإلكتروني": ("Email Address", "البريد الإلكتروني / Email"),
-    "رقم الجوال": ("Phone Number", "رقم الجوال / Phone"),
     "الراتب المتوقع": ("Expected Salary", "الراتب المتوقع / Expected Salary"),
     "المرحلة الحالية": ("Application Stage", "المرحلة / Stage"),
     "حالة الطلب": ("Application Status", "الحالة / Status"),

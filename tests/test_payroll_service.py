@@ -214,7 +214,9 @@ class TestPayrollService(unittest.TestCase):
             "identification_id": "1011121314",
         }
         self.mock_gw.create_payslip.return_value = 801
-        self.mock_gw.read_payslip.return_value = {"id": 801, "net_wage": 11000.0}
+        self.mock_gw.read_payslip.side_effect = lambda record_id, fields: {
+            **self.mock_gw.create_payslip.call_args.kwargs, "id": record_id,
+        }
 
         dry_res = self.service.dry_run_payslip(
             employee_id=301,

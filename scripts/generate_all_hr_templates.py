@@ -5,8 +5,8 @@ Generates:
 2. 1 Master All-in-One Client Onboarding Workbook in templates/master/Master_Client_Onboarding_Template.xlsx
 
 Features:
-- Live Odoo schema alignment (Companies, Departments, Jobs, Custom models).
-- Saudi Labor Law and GOSI compliance (Articles 53, 70, 77, 80, 84, 85, 87, 92, 107, 109, 113).
+- Offline template regeneration with synthetic reference data.
+- Historical Saudi labor and GOSI examples; verify current requirements before use.
 - Professional Resend/Tailored visual hierarchy (Color-coded headers, example rows, dropdowns).
 - Text formatting for Phone, IBAN, National ID, CR, VAT to prevent leading-zero truncation.
 - RTL layout and comprehensive Arabic instructions.
@@ -14,32 +14,15 @@ Features:
 
 from __future__ import annotations
 
-import os
-import sys
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-
-if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-if sys.stderr and hasattr(sys.stderr, "reconfigure"):
-    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-# Setup paths
-ROOT_DIR = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT_DIR))
-
-MODULAR_DIR = ROOT_DIR / "templates" / "modular"
-MASTER_DIR = ROOT_DIR / "templates" / "master"
-MODULAR_DIR.mkdir(parents=True, exist_ok=True)
-MASTER_DIR.mkdir(parents=True, exist_ok=True)
-
-# ---------------------------------------------------------------------------
 # Visual Styles (Professional Enterprise Palette)
 # ---------------------------------------------------------------------------
 FILL_REQUIRED = PatternFill("solid", fgColor="1F4E79")      # Dark Navy — Required
@@ -92,8 +75,8 @@ OVERTIME_TYPES = ["ساعات عمل عادية (1.5x الأجر الأساسي)
 GR_TYPES = ["تجديد إقامة", "إصدار تأشيرة خروج وعودة", "إصدار تأشيرة نهائية", "تجديد رخصة عمل", "تعديل مهنة في قوى ومقيم", "نقل كفالة", "إصدار إقامة جديدة"]
 APPRAISAL_TYPES = ["تقييم سنوي شامل", "تقييم فترة التجربة (90/180 يوماً)", "تقييم نصف سنوي"]
 
-# Fallback reference data if Odoo is unreachable
-COMPANIES_DEFAULT = ["شركة النخبة الذكية للتقنية", "شركة توركين للتجزئة", "شركة العقار الموحدة"]
+# Synthetic reference data for shareable workbooks
+COMPANIES_DEFAULT = ["شركة تجريبية 1", "شركة تجريبية 2", "شركة تجريبية 3"]
 BRANCHES_DEFAULT = ["فرع الرياض - المقر الرئيسي", "فرع جدة", "فرع الدمام", "فرع الخبر"]
 DEPTS_DEFAULT = ["الإدارة العامة", "الموارد البشرية", "المالية والمحاسبة", "تقنية المعلومات", "المبيعات والتسويق", "العمليات والتشغيل", "الشؤون القانونية"]
 JOBS_DEFAULT = ["مدير تنفيذي", "مدير موارد بشرية", "مسؤول محاسبة", "مطور برمجيات", "مهندس نظم", "أخصائي تسويق", "مشرف مبيعات", "منسق عمليات"]
@@ -101,31 +84,6 @@ JOBS_DEFAULT = ["مدير تنفيذي", "مدير موارد بشرية", "مس
 # ---------------------------------------------------------------------------
 # Core Helpers
 # ---------------------------------------------------------------------------
-def _load_live_reference_data(url: Optional[str] = None, db: Optional[str] = None, user: Optional[str] = None, key: Optional[str] = None) -> Dict[str, List[str]]:
-    """Loads live reference data from Odoo repository or uses verified defaults."""
-    data = {
-        "companies": COMPANIES_DEFAULT,
-        "branches": BRANCHES_DEFAULT,
-        "departments": DEPTS_DEFAULT,
-        "jobs": JOBS_DEFAULT,
-    }
-    try:
-        from odoo_readonly_repository import OdooReadonlyRepository
-        repo = OdooReadonlyRepository(url=url, db=db, username=user, api_key=key)
-        comps = repo.get_accessible_companies()
-        if comps:
-            data["companies"] = [c["name"] for c in comps if c.get("name")]
-        depts = repo.get_departments()
-        if depts:
-            data["departments"] = [d["name"] for d in depts if d.get("name")]
-        jobs = repo.get_jobs()
-        if jobs:
-            data["jobs"] = [j["name"] for j in jobs if j.get("name")]
-    except Exception as exc:
-        print(f"  [Notice] Using default reference data (connection fallback: {exc})")
-    return data
-
-
 def _set_col_width(ws, col_idx: int, width: float) -> None:
     ws.column_dimensions[get_column_letter(col_idx)].width = width
 
@@ -270,7 +228,7 @@ def get_company_setup_spec() -> Dict[str, Any]:
             {"key": "parent_company", "label": "الشركة الأم (في حال كان فرعاً)", "required": False, "width": 28},
         ],
         "example": [
-            "شركة النخبة الذكية للتقنية", "Al-Nokhba Smart Tech Co.", "1010998877", "300123456700003", "998877665", "12-345678", "مصرف الراجحي", "SA4480000123456789012345", "الرياض", "العليا", "طريق الملك فهد", "12214", "0112345678", "hr@alnokhba.sa", "مقر رئيسي", ""
+            "شركة تجريبية 1", "Al-Nokhba Smart Tech Co.", "1010998877", "300123456700003", "998877665", "12-345678", "مصرف الراجحي", "SA4480000123456789012345", "الرياض", "العليا", "طريق الملك فهد", "12214", "0112345678", "hr@alnokhba.sa", "مقر رئيسي", ""
         ],
         "rules": [
             "الحقول التي تحمل علامة (*) إلزامية لإنشاء المنشأة في Odoo.",
@@ -650,7 +608,7 @@ def get_employees_spec(ref_data: Dict[str, List[str]]) -> Dict[str, Any]:
             {"key": "hiring_date", "label": "تاريخ المباشرة *", "required": True, "format": "YYYY-MM-DD", "width": 20},
         ],
         "example": [
-            "عبدالله بن محمد الغامدي", "Abdullah Al-Ghamdi", "1088776655", "سعودي", "ذكر", "1994-05-12", "متزوج", "0501234567", "a.ghamdi@alnokhba.sa", "شركة النخبة الذكية للتقنية", "فرع الرياض - المقر الرئيسي", "المالية والمحاسبة", "مسؤول محاسبة", "2026-01-01"
+            "عبدالله بن محمد الغامدي", "Abdullah Al-Ghamdi", "1088776655", "سعودي", "ذكر", "1994-05-12", "متزوج", "0501234567", "a.ghamdi@alnokhba.sa", "شركة تجريبية 1", "فرع الرياض - المقر الرئيسي", "المالية والمحاسبة", "مسؤول محاسبة", "2026-01-01"
         ],
         "rules": [
             "رقم الهوية الوطنية أو الإقامة يتكون من 10 أرقام.",
@@ -776,24 +734,24 @@ def build_master_onboarding_workbook(specs: List[Dict[str, Any]], ref_catalog: D
     print(f"\n🌟 [MASTER SUCCESS] Generated Master Onboarding Template at:\n   --> {saved_master}\n")
 
 
-def generate_all(url: Optional[str] = None, db: Optional[str] = None, user: Optional[str] = None, key: Optional[str] = None):
-    """Generates the full suite of modular and master templates."""
+def generate_all(output_dir: Path) -> None:
+    """Generate the full suite in a new directory using synthetic data."""
+    output_dir.mkdir(parents=True, exist_ok=False)
+    modular_dir = output_dir / "modular"
+    master_dir = output_dir / "master"
+    modular_dir.mkdir()
+    master_dir.mkdir()
     print("=" * 70)
     print("🚀 Odoo HR Multi-Module & Master Templates Suite Generator")
     print(f"Timestamp: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}")
-    if url or db:
-        print(f"Target Odoo Instance: {url} | DB: {db} | User: {user}")
-    else:
-        print("Target: Using Active Odoo Configuration")
-    print("=" * 70)
-
-    # 1. Prepare reference catalog
-    live_data = _load_live_reference_data(url=url, db=db, user=user, key=key)
+    reference_data = {
+        "companies": COMPANIES_DEFAULT,
+        "branches": BRANCHES_DEFAULT,
+        "departments": DEPTS_DEFAULT,
+        "jobs": JOBS_DEFAULT,
+    }
     ref_catalog: Dict[str, List[str]] = {
-        "companies": live_data["companies"],
-        "branches": live_data["branches"],
-        "departments": live_data["departments"],
-        "jobs": live_data["jobs"],
+        **reference_data,
         "banks": BANKS_SAUDI,
         "cities": CITIES_SAUDI,
         "nationalities": NATIONALITIES,
@@ -815,10 +773,10 @@ def generate_all(url: Optional[str] = None, db: Optional[str] = None, user: Opti
         "tx_statuses": ["جديدة", "تحت الإجراء", "مكتملة ومعتمدة", "ملغاة"],
     }
 
-    # 2. Gather all 12 functional specs
+    # Gather the modular workbook specs.
     all_specs = [
         get_company_setup_spec(),
-        get_employees_spec(live_data),
+        get_employees_spec(reference_data),
         get_contracts_spec(),
         get_payroll_gosi_spec(),
         get_timeoff_spec(),
@@ -835,28 +793,27 @@ def generate_all(url: Optional[str] = None, db: Optional[str] = None, user: Opti
     # 3. Generate Modular standalone templates
     print("\n--- Generating 13 Modular Standalone Templates ---")
     for spec in all_specs:
-        out_file = MODULAR_DIR / spec["file_name"]
+        out_file = modular_dir / spec["file_name"]
         build_standalone_template(spec, ref_catalog, out_file)
 
     # 4. Generate Master Workbook
     print("\n--- Generating Master Client Onboarding Workbook ---")
-    master_file = MASTER_DIR / "Master_Client_Onboarding_Template.xlsx"
+    master_file = master_dir / "Master_Client_Onboarding_Template.xlsx"
     build_master_onboarding_workbook(all_specs, ref_catalog, master_file)
 
     print("=" * 70)
     print("✅ All templates generated successfully!")
-    print(f"Modular: {len(all_specs)} files in {MODULAR_DIR}")
-    print(f"Master:  1 multi-tab file in {MASTER_DIR}")
+    print(f"Modular: {len(all_specs)} files in {modular_dir}")
+    print(f"Master:  1 multi-tab file in {master_dir}")
     print("=" * 70)
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Generate Odoo HR Templates dynamically")
-    parser.add_argument("--url", help="Odoo Server URL", default=None)
-    parser.add_argument("--db", help="Odoo Database Name", default=None)
-    parser.add_argument("--user", help="Odoo Username / Email", default=None)
-    parser.add_argument("--key", help="Odoo API Key", default=None)
+    parser = argparse.ArgumentParser(description="Generate synthetic Odoo HR workbooks offline")
+    parser.add_argument("--output-dir", type=Path, required=True, help="New directory for generated workbooks")
     args = parser.parse_args()
-
-    generate_all(url=args.url, db=args.db, user=args.user, key=args.key)
+    try:
+        generate_all(args.output_dir)
+    except OSError as exc:
+        parser.exit(1, f"Unable to generate workbooks: {exc.strerror or type(exc).__name__}\n")

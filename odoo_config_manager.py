@@ -8,8 +8,13 @@ Allows dynamic switching between multiple Odoo instances and databases:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
+import hashlib
 import json
 import os
+import tempfile
 import xmlrpc.client
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -78,6 +83,118 @@ def get_active_odoo_config() -> Dict[str, str]:
     return config
 
 
+class OdooConnectionScopeError(ValueError):
+    """The requested Odoo connection or company cannot be used."""
+
+
+@dataclass(frozen=True)
+class OdooExecutionScope:
+    connection_id: str
+    config: Dict[str, str] = field(repr=False)
+    company_id: Optional[int] = None
+
+    @property
+    def identity(self) -> str:
+        target = [self.config.get(key, "") for key in ("url", "db", "username")]
+        return hashlib.sha256(json.dumps([self.connection_id, *target]).encode()).hexdigest()
+
+
+    @property
+    def target_identity(self) -> str:
+        """Non-secret identity of a connection, account and selected company."""
+        return hashlib.sha256(json.dumps([self.identity, self.company_id]).encode()).hexdigest()
+
+    def require_credentials(self) -> Dict[str, str]:
+        keys = ("url", "db", "username", "api_key")
+        if not all(isinstance(self.config.get(key), str) and self.config[key].strip() for key in keys):
+            raise OdooConnectionScopeError("بيانات اتصال Odoo غير مكتملة.")
+        return {key: self.config[key] for key in keys}
+
+    def matches_repository(self, repository: Any) -> bool:
+        return (
+            repository is not None
+            and all(getattr(repository, key, None) == self.config.get(key)
+                    for key in ("url", "db", "username", "api_key"))
+            and getattr(repository, "_connection_id", "default") == self.connection_id
+        )
+
+
+_execution_scope: ContextVar[Optional[OdooExecutionScope]] = ContextVar("odoo_execution_scope", default=None)
+
+
+def current_odoo_scope() -> Optional[OdooExecutionScope]:
+    return _execution_scope.get()
+
+
+def resolve_odoo_connection(connection_id: Optional[str] = None) -> OdooExecutionScope:
+    scope = current_odoo_scope()
+    if scope is not None:
+        if connection_id is not None and scope.connection_id != connection_id:
+            raise OdooConnectionScopeError("الاتصال المطلوب لا يطابق نطاق العملية.")
+        return scope
+
+    key = "default" if connection_id is None else connection_id
+    if key == "default":
+        config = dict(get_active_odoo_config())
+        config["api_key"] = config.get("api_key") or config.get("password") or os.environ.get("ODOO_PASSWORD", "")
+        return OdooExecutionScope(key, config)
+
+    try:
+        entries = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))["connections"]
+        record = entries[key]
+        config = {k: record[k] for k in ("url", "db", "username", "api_key")}
+        if not all(isinstance(value, str) and value.strip() for value in config.values()):
+            raise ValueError("Incomplete named connection")
+        config["url"] = normalize_odoo_url(config["url"])
+    except (OSError, KeyError, TypeError, ValueError):
+        raise OdooConnectionScopeError("اتصال Odoo المحدد غير متاح.") from None
+    return OdooExecutionScope(key, config)
+
+
+def require_odoo_target(identity: Optional[str], scope: Optional[OdooExecutionScope] = None) -> OdooExecutionScope:
+    """Resume only a previously bound target. An absent binding cannot select a target."""
+    if identity:
+        scope = scope or resolve_odoo_connection("default")
+        if identity == scope.target_identity:
+            return scope
+    raise OdooConnectionScopeError("تعذّر إثبات وجهة Odoo أو تغيّرت. أعد إنشاء المعاينة والاعتماد عند الحاجة.")
+
+
+def resolve_legacy_service_connection() -> OdooExecutionScope:
+    """Factories with no selectable connection/company use the server's default only."""
+    scope = resolve_odoo_connection("default")
+    if scope.company_id is not None:
+        raise OdooConnectionScopeError("هذه الخدمة تتطلب مسارًا يدعم سياق المنشأة المحددة.")
+    return scope
+
+
+def resolve_odoo_write_credentials(url=None, db=None, username=None, api_key=None) -> Dict[str, str]:
+    """Honor explicit injected credentials and reject conflicts with the execution scope."""
+    supplied = {"url": normalize_odoo_url(url) if url else None,
+                "db": db, "username": username, "api_key": api_key}
+    scope = current_odoo_scope()
+    if scope is not None:
+        config = scope.require_credentials()
+        if any(value and value != config[key] for key, value in supplied.items()):
+            raise OdooConnectionScopeError("بيانات بوابة الكتابة لا تطابق اتصال العملية.")
+        return config
+    if all(supplied.values()):
+        return {key: value for key, value in supplied.items() if value is not None}
+    config = resolve_odoo_connection().require_credentials()
+    if any(value and value != config[key] for key, value in supplied.items()):
+        raise OdooConnectionScopeError("يلزم تحديد بيانات الاتصال كاملة للوجهة المخصصة.")
+    return config
+
+
+@contextmanager
+def use_odoo_scope(scope: OdooExecutionScope):
+    token = _execution_scope.set(scope)
+    try:
+        yield
+    finally:
+        _execution_scope.reset(token)
+
+
 def test_odoo_connection(url: str, db: str, username: str, api_key: str, timeout: int = 15) -> Dict[str, Any]:
     """Tests XML-RPC authentication against a specified Odoo instance."""
     url = normalize_odoo_url(url)
@@ -144,14 +261,30 @@ def test_odoo_connection(url: str, db: str, username: str, api_key: str, timeout
 
 def save_active_odoo_config(url: str, db: str, username: str, api_key: str) -> None:
     """Saves verified credentials to config/odoo_connection.json and updates current process os.environ."""
-    data = {
+    data: Dict[str, Any] = {
         "url": normalize_odoo_url(url),
         "db": db.strip(),
         "username": username.strip(),
         "api_key": api_key.strip(),
     }
-    with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    if CONFIG_FILE.exists():
+        try:
+            saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            saved = {}
+        if isinstance(saved, dict) and isinstance(saved.get("connections"), dict):
+            data["connections"] = saved["connections"]
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=CONFIG_FILE.parent, delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        temp_path.replace(CONFIG_FILE)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
 
     # Sync current runtime environment
     os.environ["ODOO_URL"] = data["url"]

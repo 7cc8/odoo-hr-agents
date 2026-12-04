@@ -25,12 +25,15 @@ from __future__ import annotations
 import os
 import json
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from execution_control import check_execution, execution_scope
+from odoo_readonly_repository import OdooReadonlyRepository, approval_binding, take_connection_approval
 from odoo_letter_write_gateway import OdooLetterWriteGateway
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
 from eos_service import detect_employee_nationality
 
 LETTER_AUDIT_LOG_FILE = os.path.join(os.path.dirname(__file__), "logs", "letter_audit_log.jsonl")
@@ -131,6 +134,9 @@ class LetterApplyResult:
     verification_code: str
     message_ar: str
     errors: List[str] = field(default_factory=list)
+    readback_verified: Optional[bool] = None
+    execution_status: str = "failed"
+    audit_logged: bool = False
 
 
 class LetterService:
@@ -145,7 +151,7 @@ class LetterService:
     ):
         self.repo = repo or OdooReadonlyRepository()
         self.gateway = gateway or OdooLetterWriteGateway()
-        self._pending_tokens: Dict[str, LetterDryRunResult] = {}
+        self._pending_tokens: Dict[str, dict] = {}
         os.makedirs(os.path.dirname(LETTER_AUDIT_LOG_FILE), exist_ok=True)
         os.makedirs(LETTERS_OUTPUT_DIR, exist_ok=True)
 
@@ -454,10 +460,25 @@ class LetterService:
             errors=errors,
         )
 
-        # حفظ الرمز في الذاكرة لتنفيذ التحقق المزدوج
-        self._pending_tokens[approval_token] = result
+        # حفظ الرمز في الذاكرة مرتبطاً بنطاق الاتصال والمستخدم لتنفيذ التحقق المزدوج
+        if result.is_valid:
+            self._pending_tokens[approval_token] = {**approval_binding(self.repo), "draft": deepcopy(result)}
         return result
 
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
+        try:
+            audit_dir = os.path.dirname(LETTER_AUDIT_LOG_FILE)
+            if audit_dir:
+                os.makedirs(audit_dir, exist_ok=True)
+            from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+            enriched = {**entry, **scoped_specialist_audit_metadata(self.repo)}
+            with open(LETTER_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
+                af.write(json.dumps(mask_audit_secrets(enriched), ensure_ascii=False) + "\n")
+            return True
+        except Exception:
+            return False
+
+    @execution_scope()
     def apply_letter(
         self,
         approval_token: str,
@@ -468,7 +489,29 @@ class LetterService:
         المرحلة الثانية من التحقق المزدوج: التأكد من رمز الموافقة والكلمة الإلزامية "تأكيد"،
         ثم الحفظ في Odoo وإجراء فحص القراءة المستقل (Readback Verification) وتوليد المستند.
         """
-        if not approval_token or approval_token not in self._pending_tokens:
+        check_execution()
+        # فحص كلمة التأكيد الإلزامية
+        if user_confirmation_text.strip() != "تأكيد":
+            return LetterApplyResult(
+                is_success=False,
+                approval_request_id=None,
+                employee_id=0,
+                employee_name="",
+                letter_type="",
+                request_status="rejected",
+                readback_data=None,
+                pdf_path=None,
+                html_path=None,
+                verification_code="",
+                message_ar="مبدأ التحقق المزدوج: يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد وإصدار الخطاب.",
+                errors=["نص التأكيد غير مطابق للكلمة الإلزامية 'تأكيد'."],
+                readback_verified=None,
+                execution_status="rejected",
+                audit_logged=False,
+            )
+
+        bound = take_connection_approval(self._pending_tokens, approval_token, self.repo) if approval_token else None
+        if bound is None:
             return LetterApplyResult(
                 is_success=False,
                 approval_request_id=None,
@@ -482,26 +525,12 @@ class LetterService:
                 verification_code="",
                 message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية. يجب إجراء المعاينة (Dry-Run) أولاً.",
                 errors=["رمز الموافقة approval_token غير موجود أو منتهي الصلاحية."],
+                readback_verified=None,
+                execution_status="failed",
+                audit_logged=False,
             )
 
-        draft = self._pending_tokens[approval_token]
-
-        # فحص كلمة التأكيد الإلزامية
-        if user_confirmation_text.strip() != "تأكيد":
-            return LetterApplyResult(
-                is_success=False,
-                approval_request_id=None,
-                employee_id=draft.employee_id,
-                employee_name=draft.employee_name,
-                letter_type=draft.letter_type,
-                request_status="rejected",
-                readback_data=None,
-                pdf_path=None,
-                html_path=None,
-                verification_code="",
-                message_ar="مبدأ التحقق المزدوج: يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد وإصدار الخطاب.",
-                errors=["نص التأكيد غير مطابق للكلمة الإلزامية 'تأكيد'."],
-            )
+        draft = bound["draft"]
 
         verification_code = self._generate_verification_code(draft.employee_id, draft.letter_type)
 
@@ -528,53 +557,49 @@ class LetterService:
         if draft.bank_account_number:
             values["bank_account_number"] = draft.bank_account_number
 
-        try:
-            req_id = self.gateway.create_letter_request(values)
-        except Exception as exc:
-            return LetterApplyResult(
-                is_success=False,
-                approval_request_id=None,
-                employee_id=draft.employee_id,
-                employee_name=draft.employee_name,
-                letter_type=draft.letter_type,
-                request_status="failed",
-                readback_data=None,
-                pdf_path=None,
-                html_path=None,
-                verification_code=verification_code,
-                message_ar=f"فشل إنشاء طلب الخطاب في Odoo: {exc}",
-                errors=[str(exc)],
-            )
+        expected = {
+            "request_employee_id": draft.employee_id,
+            "category_id": draft.category_id,
+            "to": draft.recipient,
+            "purpose": draft.purpose,
+            "letter_language": letter_lang_code,
+            "chamber_of_commerce_stamp": draft.chamber_of_commerce_stamp,
+        }
+        created_id, evidence, readback = write_and_verify_odoo_effect(
+            lambda: self.gateway.create_letter_request(values),
+            self.gateway.read_letter_request,
+            expected,
+            extra_fields=("name", "request_status"),
+        )
 
-        # التحقق المستقل بعد الكتابة (Readback Verification)
-        readback = None
-        try:
-            readback = self.gateway.read_letter_request(req_id)
-        except Exception:
-            readback = {"id": req_id, "status": "unknown"}
+        verified = evidence["readback_verified"] is True
+        execution_status = evidence["execution_status"]
+        readback_data = readback if readback else None
 
-        # توليد المستندات HTML و PDF
+        # توليد المستندات HTML و PDF فقط عند ثبوت نجاح التنفيذ عبر Readback
         html_path = None
         pdf_path = None
-        try:
-            html_content = self.render_letter_html(draft, verification_code, req_id)
-            html_filename = f"letter_{req_id}_{verification_code}.html"
-            html_path = os.path.join(LETTERS_OUTPUT_DIR, html_filename)
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
+        if verified and created_id is not None:
+            try:
+                os.makedirs(LETTERS_OUTPUT_DIR, exist_ok=True)
+                html_content = self.render_letter_html(draft, verification_code, created_id)
+                html_filename = f"letter_{created_id}_{verification_code}.html"
+                html_path = os.path.join(LETTERS_OUTPUT_DIR, html_filename)
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html_content)
 
-            # محاولة توليد PDF باستخدام Playwright
-            pdf_filename = f"letter_{req_id}_{verification_code}.pdf"
-            pdf_path = os.path.join(LETTERS_OUTPUT_DIR, pdf_filename)
-            self._render_html_to_pdf_playwright(html_path, pdf_path)
-        except Exception as doc_err:
-            draft.notes.append(f"تنبيه توليد المستند: {doc_err}")
+                # محاولة توليد PDF باستخدام Playwright
+                pdf_filename = f"letter_{created_id}_{verification_code}.pdf"
+                pdf_path = os.path.join(LETTERS_OUTPUT_DIR, pdf_filename)
+                self._render_html_to_pdf_playwright(html_path, pdf_path)
+            except Exception as doc_err:
+                draft.notes.append(f"تنبيه توليد المستند: {doc_err}")
 
         # تسجيل وتدقيق العملية في سجل التدقيق
         audit_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "action": "create_letter_request",
-            "approval_request_id": req_id,
+            "approval_request_id": created_id,
             "verification_code": verification_code,
             "employee_id": draft.employee_id,
             "employee_name": draft.employee_name,
@@ -588,28 +613,32 @@ class LetterService:
             "executor": executor,
             "html_path": html_path,
             "pdf_path": pdf_path,
+            **evidence,
         }
-        try:
-            with open(LETTER_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
-                af.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        audit_logged = self._write_audit_log(audit_entry)
 
-        # مسح الرمز المستخدم من الذاكرة
-        self._pending_tokens.pop(approval_token, None)
+        message_ar = odoo_effect_message(
+            evidence,
+            f"تم إصدار وتوثيق الخطاب بنجاح في Odoo (طلب رقم #{created_id}) برمز التحقق {verification_code}.",
+        )
+        request_status = (readback_data.get("request_status") if readback_data else None) or execution_status
 
         return LetterApplyResult(
-            is_success=True,
-            approval_request_id=req_id,
+            is_success=verified,
+            approval_request_id=created_id,
             employee_id=draft.employee_id,
             employee_name=draft.employee_name,
             letter_type=draft.letter_type,
-            request_status=readback.get("request_status") if readback else "new",
-            readback_data=readback,
+            request_status=request_status,
+            readback_data=readback_data,
             pdf_path=pdf_path if (pdf_path and os.path.exists(pdf_path)) else None,
             html_path=html_path,
             verification_code=verification_code,
-            message_ar=f"تم إصدار وتوثيق الخطاب بنجاح في Odoo (طلب رقم #{req_id}) برمز التحقق {verification_code}.",
+            message_ar=message_ar,
+            errors=[] if verified else [message_ar],
+            readback_verified=evidence["readback_verified"],
+            execution_status=execution_status,
+            audit_logged=audit_logged,
         )
 
     def _render_html_to_pdf_playwright(self, html_path: str, pdf_path: str) -> bool:

@@ -19,12 +19,16 @@ from __future__ import annotations
 import os
 import json
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
+from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from execution_control import check_execution, execution_scope
+from odoo_readonly_repository import OdooReadonlyRepository, approval_binding, take_connection_approval
 from odoo_expense_write_gateway import OdooExpenseWriteGateway
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
 from eos_service import detect_employee_nationality
 
 EXPENSE_AUDIT_LOG_FILE = os.path.join(os.path.dirname(__file__), "logs", "expense_audit_log.jsonl")
@@ -114,9 +118,23 @@ class ExpenseApplyResult:
     html_path: Optional[str]
     message_ar: str
     errors: List[str] = field(default_factory=list)
+    readback_verified: Optional[bool] = None
+    execution_status: str = "failed"
+    audit_logged: bool = False
 
 
-_SHARED_PENDING_EXPENSE_TOKENS: Dict[str, ExpenseDryRunResult] = {}
+_SHARED_PENDING_EXPENSE_TOKENS: Dict[str, dict] = {}
+_SHARED_PENDING_EXPENSE_LOCK = Lock()
+
+
+def _active_company_id(repo: Any) -> Optional[int]:
+    from odoo_config_manager import current_odoo_scope
+
+    scope = current_odoo_scope()
+    if scope is not None and type(scope.company_id) is int:
+        return scope.company_id
+    cid = getattr(repo, "company_id", None)
+    return cid if type(cid) is int else None
 
 
 class ExpenseService:
@@ -289,9 +307,28 @@ class ExpenseService:
             errors=errors,
         )
 
-        self._pending_tokens[approval_token] = result
+        if result.is_valid:
+            with _SHARED_PENDING_EXPENSE_LOCK:
+                self._pending_tokens[approval_token] = {
+                    **approval_binding(self.repo),
+                    "draft": deepcopy(result),
+                }
         return result
 
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
+        try:
+            audit_dir = os.path.dirname(EXPENSE_AUDIT_LOG_FILE)
+            if audit_dir:
+                os.makedirs(audit_dir, exist_ok=True)
+            from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+            enriched = {**entry, **scoped_specialist_audit_metadata(self.repo)}
+            with open(EXPENSE_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
+                af.write(json.dumps(mask_audit_secrets(enriched), ensure_ascii=False) + "\n")
+            return True
+        except Exception:
+            return False
+
+    @execution_scope()
     def apply_expense(
         self,
         approval_token: str,
@@ -302,7 +339,29 @@ class ExpenseService:
         المرحلة الثانية من التحقق المزدوج: التأكد من رمز الموافقة والكلمة الإلزامية "تأكيد"،
         ثم الحفظ في Odoo (hr.expense) وإجراء فحص القراءة المستقل (Readback Verification).
         """
-        if not approval_token or approval_token not in self._pending_tokens:
+        check_execution()
+        if not user_confirmation_text or user_confirmation_text.strip() != "تأكيد":
+            return ExpenseApplyResult(
+                is_success=False,
+                expense_id=None,
+                employee_id=0,
+                employee_name="",
+                total_amount=0.0,
+                reference_code="",
+                state="rejected",
+                readback_data=None,
+                pdf_path=None,
+                html_path=None,
+                message_ar="مبدأ التحقق المزدوج: يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد وتسجيل المصروف.",
+                errors=["نص التأكيد غير مطابق للكلمة الإلزامية 'تأكيد'."],
+                readback_verified=None,
+                execution_status="rejected",
+                audit_logged=False,
+            )
+
+        with _SHARED_PENDING_EXPENSE_LOCK:
+            bound = take_connection_approval(self._pending_tokens, approval_token, self.repo) if approval_token else None
+        if bound is None:
             return ExpenseApplyResult(
                 is_success=False,
                 expense_id=None,
@@ -316,11 +375,14 @@ class ExpenseService:
                 html_path=None,
                 message_ar="رمز الموافقة غير صالح أو منتهي الصلاحية. يجب إجراء المعاينة (Dry-Run) أولاً.",
                 errors=["رمز الموافقة approval_token غير موجود أو منتهي الصلاحية."],
+                readback_verified=None,
+                execution_status="failed",
+                audit_logged=False,
             )
 
-        draft = self._pending_tokens[approval_token]
-
-        if user_confirmation_text.strip() != "تأكيد":
+        draft = bound["draft"]
+        active_company = _active_company_id(self.repo)
+        if active_company is not None and draft.company_id != active_company:
             return ExpenseApplyResult(
                 is_success=False,
                 expense_id=None,
@@ -328,12 +390,15 @@ class ExpenseService:
                 employee_name=draft.employee_name,
                 total_amount=draft.total_amount,
                 reference_code=draft.reference_code,
-                state="rejected",
+                state="failed",
                 readback_data=None,
                 pdf_path=None,
                 html_path=None,
-                message_ar="مبدأ التحقق المزدوج: يلزم إدخال الكلمة الصريحة 'تأكيد' لاعتماد وتسجيل المصروف.",
-                errors=["نص التأكيد غير مطابق للكلمة الإلزامية 'تأكيد'."],
+                message_ar="نطاق المنشأة الحالي لا يطابق منشأة مسودة المصروف المعتمدة.",
+                errors=["عدم تطابق company_id بين نطاق التنفيذ ومسودة المصروف."],
+                readback_verified=None,
+                execution_status="failed",
+                audit_logged=False,
             )
 
         values: Dict[str, Any] = {
@@ -347,52 +412,46 @@ class ExpenseService:
             "company_id": draft.company_id,
         }
 
-        try:
-            exp_id = self.gateway.create_expense(values)
-        except Exception as exc:
-            return ExpenseApplyResult(
-                is_success=False,
-                expense_id=None,
-                employee_id=draft.employee_id,
-                employee_name=draft.employee_name,
-                total_amount=draft.total_amount,
-                reference_code=draft.reference_code,
-                state="failed",
-                readback_data=None,
-                pdf_path=None,
-                html_path=None,
-                message_ar=f"فشل إنشاء المصروف في Odoo: {exc}",
-                errors=[str(exc)],
-            )
+        expected = {
+            "employee_id": draft.employee_id,
+            "product_id": draft.product_id,
+            "total_amount": draft.total_amount,
+            "company_id": draft.company_id,
+        }
+        created_id, evidence, readback = write_and_verify_odoo_effect(
+            lambda: self.gateway.create_expense(values),
+            self.gateway.read_expense,
+            expected,
+            extra_fields=("name", "state", "date"),
+        )
 
-        # التحقق المستقل بعد الكتابة (Readback Verification)
-        readback = None
-        try:
-            readback = self.gateway.read_expense(exp_id)
-        except Exception:
-            readback = {"id": exp_id, "state": "draft"}
+        verified = evidence["readback_verified"] is True
+        execution_status = evidence["execution_status"]
+        readback_data = readback if readback else None
 
-        # توليد المستندات HTML و PDF
+        # توليد المستندات HTML و PDF فقط عند ثبوت نجاح التنفيذ عبر Readback
         html_path = None
         pdf_path = None
-        try:
-            html_content = self.render_expense_html(draft, exp_id)
-            html_filename = f"expense_{exp_id}_{draft.reference_code}.html"
-            html_path = os.path.join(EXPENSES_OUTPUT_DIR, html_filename)
-            with open(html_path, "w", encoding="utf-8") as f:
-                f.write(html_content)
+        if verified and created_id is not None:
+            try:
+                os.makedirs(EXPENSES_OUTPUT_DIR, exist_ok=True)
+                html_content = self.render_expense_html(draft, created_id)
+                html_filename = f"expense_{created_id}_{draft.reference_code}.html"
+                html_path = os.path.join(EXPENSES_OUTPUT_DIR, html_filename)
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html_content)
 
-            pdf_filename = f"expense_{exp_id}_{draft.reference_code}.pdf"
-            pdf_path = os.path.join(EXPENSES_OUTPUT_DIR, pdf_filename)
-            self._render_html_to_pdf(html_path, pdf_path)
-        except Exception as doc_err:
-            draft.notes.append(f"تنبيه توليد الوثيقة: {doc_err}")
+                pdf_filename = f"expense_{created_id}_{draft.reference_code}.pdf"
+                pdf_path = os.path.join(EXPENSES_OUTPUT_DIR, pdf_filename)
+                self._render_html_to_pdf(html_path, pdf_path)
+            except Exception as doc_err:
+                draft.notes.append(f"تنبيه توليد الوثيقة: {doc_err}")
 
         # تسجيل وتدقيق العملية في سجل التدقيق
         audit_entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "action": "create_expense",
-            "expense_id": exp_id,
+            "expense_id": created_id,
             "reference_code": draft.reference_code,
             "employee_id": draft.employee_id,
             "employee_name": draft.employee_name,
@@ -403,27 +462,32 @@ class ExpenseService:
             "executor": executor,
             "html_path": html_path,
             "pdf_path": pdf_path,
+            **evidence,
         }
-        try:
-            with open(EXPENSE_AUDIT_LOG_FILE, "a", encoding="utf-8") as af:
-                af.write(json.dumps(audit_entry, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+        audit_logged = self._write_audit_log(audit_entry)
 
-        self._pending_tokens.pop(approval_token, None)
+        message_ar = odoo_effect_message(
+            evidence,
+            f"تم تسجيل مطالبة المصروف بنجاح في Odoo (سجل رقم #{created_id}) بمبلغ {draft.total_amount:,.2f} ر.س.",
+        )
+        state = (readback_data.get("state") if readback_data else None) or execution_status
 
         return ExpenseApplyResult(
-            is_success=True,
-            expense_id=exp_id,
+            is_success=verified,
+            expense_id=created_id,
             employee_id=draft.employee_id,
             employee_name=draft.employee_name,
             total_amount=draft.total_amount,
             reference_code=draft.reference_code,
-            state=readback.get("state") if readback else "draft",
-            readback_data=readback,
+            state=state,
+            readback_data=readback_data,
             pdf_path=pdf_path if (pdf_path and os.path.exists(pdf_path)) else None,
             html_path=html_path,
-            message_ar=f"تم تسجيل مطالبة المصروف بنجاح في Odoo (سجل رقم #{exp_id}) بمبلغ {draft.total_amount:,.2f} ر.س.",
+            message_ar=message_ar,
+            errors=[] if verified else [message_ar],
+            readback_verified=evidence["readback_verified"],
+            execution_status=execution_status,
+            audit_logged=audit_logged,
         )
 
     def _render_html_to_pdf(self, html_path: str, pdf_path: str) -> bool:

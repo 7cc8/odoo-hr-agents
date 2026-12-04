@@ -63,22 +63,25 @@ class _FakeSeraj:
 def chat(monkeypatch):
     import seraj_llm_service
     monkeypatch.setattr(seraj_llm_service, "SerajLLMService", _FakeSeraj)
-    session = SerajSessionManager.get_instance().get_session("auth-test-chat")
-    session.clear_pending_action()
-    yield session
-    session.clear_pending_action()
+    from types import SimpleNamespace
+    monkeypatch.setattr("odoo_agent_tools._get_repository", lambda: SimpleNamespace(get_company_ids=lambda: [1]))
+    monkeypatch.setattr(SerajSessionManager, "_instance", SerajSessionManager())
+    yield TestClient(app)
 
 
 CHAT_BODY = {"message": "مرحبا", "chat_id": "auth-test-chat", "company_id": 1,
              "company_name": "x", "operation_id": "op_auth_test"}
 
 
-def test_chat_without_pending_write_needs_no_token(chat):
-    assert client.post("/api/seraj/chat", json=CHAT_BODY).status_code != 401
+def test_chat_without_pending_write_requires_token(chat):
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY).status_code == 401
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY, headers=GOOD).status_code == 200
 
 
 def test_chat_with_pending_write_requires_token(chat):
-    chat.pending_action = {"type": "delete", "plan_id": "plan_1_deadbeef"}
-    assert client.post("/api/seraj/chat", json=CHAT_BODY).status_code == 401
-    assert client.post("/api/seraj/chat", json=CHAT_BODY, headers=BAD).status_code == 401
-    assert lenient.post("/api/seraj/chat", json=CHAT_BODY, headers=GOOD).status_code not in (401, 503)
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY, headers=GOOD).status_code == 200
+    instance = SerajSessionManager.get_instance()
+    instance.sessions["auth-test-chat"].pending_action = {"type": "delete", "plan_id": "plan_1_deadbeef"}
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY).status_code == 401
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY, headers=BAD).status_code == 401
+    assert chat.post("/api/seraj/chat", json=CHAT_BODY, headers=GOOD).status_code == 200

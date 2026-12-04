@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+import re
 import json
 import uuid
 import time
@@ -143,8 +144,16 @@ STATUS_LABELS_AR: Dict[str, str] = {
     "completed": "اكتمل",
     "failed": "تعذر التنفيذ",
     "inconclusive": "النتيجة غير محسومة",
+    "partial": "تنفيذ جزئي",
+    "cancelled": "أُلغيت",
     "disconnected": "انقطع اتصال متابعة الأحداث",
 }
+
+TERMINAL_OPERATION_STATUSES = frozenset({"completed", "failed", "cancelled", "inconclusive", "partial"})
+
+
+class AuditLogPersistenceError(RuntimeError):
+    """يُطلق عند تعذّر حفظ حدث العملية في ملف التدقيق الدائم على القرص."""
 
 
 def normalize_agent_id(agent_name: Optional[str]) -> str:
@@ -172,19 +181,68 @@ def normalize_agent_id(agent_name: Optional[str]) -> str:
     return mapping.get(a, a)
 
 
-def _mask_safe_ref(obj: Any) -> Any:
-    """إزالة الأسرار وكلمات المرور والبيانات الحساسة من مراجع النتائج المعروضة."""
+_REDACTED = "••••••••"
+_APPROVAL_OR_PROVIDER_TOKEN = re.compile(
+    r"\b(?:(?:DISC|APR|ATTEND|CTR|EOS|GR|LEAVE|LOAN|PAY|APP|LTR|WARN|EXP)-[0-9a-f]{8}"
+    r"|sk-[A-Za-z0-9_-]{18,}|AQ\.[A-Za-z0-9_-]{20,}|AIza[A-Za-z0-9_-]{30,}"
+    r"|(?:ghp_|github_pat_)[A-Za-z0-9_-]{20,}|\d{7,11}:[A-Za-z0-9_-]{30,})\b",
+    re.IGNORECASE,
+)
+_LABELLED_SECRET = re.compile(
+    r"(\b(?:bearer\s+|(?:api[_ -]?key|x-api-key|x-auth-token|approval[_ -]?token|"
+    r"access[_ -]?token|token|password|authorization|iban|passport[_ -]?(?:id|number)|"
+    r"national[_ -]?id|identification[_ -]?id|iqama(?:[_ -]?id)?)['\"]?\s*[=:]\s*(?:(?:bearer|basic)\s+)?['\"]?))"
+    r"([\w./+%~=-]{4,})",
+    re.IGNORECASE,
+)
+_URL_CREDENTIAL = re.compile(r"(https?://)[^\s/@]+:[^\s/@]+@", re.IGNORECASE)
+
+
+def scoped_specialist_audit_metadata(repository: Any) -> dict[str, Any]:
+    from odoo_config_manager import OdooExecutionScope, current_odoo_scope
+    from seraj_session_manager import current_session_owner
+
+    owner = current_session_owner()
+    if not owner:
+        return {}
+    metadata = {"session_owner": owner}
+    scope = current_odoo_scope()
+    if scope is None:
+        # Legacy HTTP services use the repository already bound to their default destination.
+        config = {key: getattr(repository, key, None) for key in ("url", "db", "username")}
+        connection = getattr(repository, "_connection_id", "default")
+        if not isinstance(connection, str) or not all(isinstance(value, str) and value for value in config.values()):
+            return metadata
+        scope = OdooExecutionScope(connection, config)
+    return {**metadata, "session_target": scope.target_identity,
+            "connection_id": scope.connection_id, "company_id": scope.company_id}
+
+
+def mask_audit_secrets(obj: Any) -> Any:
+    """Make a logging copy with credential values removed, retaining identifiers and usage counts."""
     if isinstance(obj, dict):
         clean = {}
-        for k, v in obj.items():
-            k_lower = str(k).lower()
-            if any(s in k_lower for s in ("password", "token", "secret", "api_key", "credential")):
-                clean[k] = "••••••••"
-            else:
-                clean[k] = _mask_safe_ref(v)
+        for key, value in obj.items():
+            normalized = re.sub(r"[^a-z0-9]", "", str(key).lower())
+            sensitive = (
+                normalized in {"authorization", "proxyauthorization", "authentication", "cookie", "setcookie",
+                               "pin", "passphrase", "apikey", "xapikey", "privkey", "privatekey",
+                               "bankaccountnumber", "iban", "bankaccountid", "identificationid", "nationalid",
+                               "nationalidnumber", "iqama", "iqamaid", "passportid", "passportnumber",
+                               "workemail", "privateemail", "attemptedworkemail",
+                               "mobilephone", "privatephone", "phone", "mobile", "jawwal", "email",
+                               "homeaddress", "privateaddress"}
+                or normalized.endswith(("token", "password", "secret", "credential", "credentials", "apikey", "privatekey"))
+                or normalized in {"approvalcode", "confirmationcode"}
+            )
+            clean[key] = _REDACTED if sensitive else mask_audit_secrets(value)
         return clean
-    elif isinstance(obj, list):
-        return [_mask_safe_ref(i) for i in obj]
+    if isinstance(obj, (list, tuple)):
+        return [mask_audit_secrets(item) for item in obj]
+    if isinstance(obj, str):
+        text = _APPROVAL_OR_PROVIDER_TOKEN.sub(_REDACTED, obj)
+        text = _LABELLED_SECRET.sub(lambda m: m[1] + _REDACTED, text)
+        return _URL_CREDENTIAL.sub(lambda m: m[1] + _REDACTED + "@", text)
     return obj
 
 
@@ -262,6 +320,7 @@ class AgentEventsService:
         self._lock = threading.Lock()
         self.operations: Dict[str, Dict[str, Any]] = {}
         self.operation_events: Dict[str, List[Dict[str, Any]]] = {}
+        self._local_operations: set[str] = set()
         self.agent_statuses: Dict[str, Dict[str, Any]] = {
             a_id: {
                 "agent_id": a_id,
@@ -319,6 +378,9 @@ class AgentEventsService:
                                 "updated_at": evt.get("timestamp"),
                                 "user_query": evt.get("user_query", "عملية موثقة"),
                                 "operation_type": evt.get("operation_type", "operation"),
+                                "session_owner": evt.get("session_owner"),
+                                "session_target": evt.get("session_target"),
+                                "chat_id": evt.get("chat_id"),
                                 "status": clean_status,
                                 "status_label": STATUS_LABELS_AR.get(clean_status, "اكتمل"),
                                 "active_agent": agent_id,
@@ -331,10 +393,13 @@ class AgentEventsService:
                                 "clarification": None,
                             }
                         else:
-                            if clean_status in ("completed", "failed", "cancelled"):
+                            if (not self.operations[op_id].get("execution_stop")
+                                    and clean_status in ("completed", "failed", "cancelled", "inconclusive", "partial")):
                                 self.operations[op_id]["status"] = clean_status
                                 self.operations[op_id]["status_label"] = STATUS_LABELS_AR.get(clean_status, "اكتمل")
                                 self.operations[op_id]["updated_at"] = evt.get("timestamp")
+                        if evt.get("event_type") == "execution_stopped":
+                            self.operations[op_id]["execution_stop"] = evt.get("metadata", {}).get("stop_reason", "cancelled")
                     except Exception:
                         continue
         except Exception:
@@ -352,8 +417,18 @@ class AgentEventsService:
         operation_id: Optional[str] = None,
     ) -> str:
         """بدء عملية جديدة وتسجيلها في المنظومة."""
+        from odoo_config_manager import current_odoo_scope
+        from seraj_session_manager import current_session_owner
+
+        scope = current_odoo_scope()
+        owner = current_session_owner()
+
         with self._lock:
+            user_query = mask_audit_secrets(user_query)
+            requester = mask_audit_secrets(requester)
             op_id = operation_id or f"op_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+            if op_id in self.operations and (owner is not None or self.operations[op_id].get("session_owner")):
+                op_id = f"op_{int(time.time())}_{uuid.uuid4().hex}"
             now_iso = datetime.now(timezone.utc).isoformat()
 
             self.operations[op_id] = {
@@ -370,6 +445,8 @@ class AgentEventsService:
                 "connection_id": connection_id,
                 "requester": requester,
                 "chat_id": chat_id,
+                "session_owner": owner,
+                "session_target": scope.target_identity if owner and scope else None,
                 "plan_id": None,
                 "plan": None,
                 "clarification": None,
@@ -377,6 +454,7 @@ class AgentEventsService:
                 "error": None,
             }
             self.operation_events[op_id] = []
+            self._local_operations.add(op_id)
 
             # تحديث حالة سراج
             self.agent_statuses["seraj"]["status_code"] = "analyzing_request"
@@ -423,6 +501,8 @@ class AgentEventsService:
         final_result: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        update_status: bool = True,
+        require_persisted: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         """تسجيل حدث تنفيذي فعلي ونشره وتوثيقه في ملف التدقيق."""
@@ -435,6 +515,8 @@ class AgentEventsService:
             description_ar = f"{agent}: {event_type}"
 
         with self._lock:
+            if self.operations.get(operation_id, {}).get("execution_stop"):
+                return {}
             return self._emit_event_locked(
                 operation_id=operation_id,
                 agent=agent,
@@ -456,6 +538,8 @@ class AgentEventsService:
                 final_result=final_result,
                 error=error,
                 metadata=metadata,
+                update_status=update_status,
+                require_persisted=require_persisted,
                 **kwargs,
             )
 
@@ -481,6 +565,8 @@ class AgentEventsService:
         final_result: Optional[Dict[str, Any]] = None,
         error: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        update_status: bool = True,
+        require_persisted: bool = False,
         **kwargs: Any,
     ) -> Dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
@@ -488,7 +574,7 @@ class AgentEventsService:
         seq = len(evt_list) + 1
         evt_id = f"evt_{operation_id}_{seq}"
 
-        safe_result = _mask_safe_ref(result_ref) if result_ref else None
+        safe_result = mask_audit_secrets(result_ref) if result_ref else None
         meta_dict = metadata or {}
         reasoning = kwargs.get("reasoning") or meta_dict.get("reasoning")
         decision = kwargs.get("decision") or meta_dict.get("decision")
@@ -519,15 +605,35 @@ class AgentEventsService:
             "connection_id": connection_id,
             "metadata": meta_dict,
         }
+        operation = self.operations.get(operation_id, {})
+        if operation:
+            event_data["operation_type"] = operation.get("operation_type")
+        if operation.get("session_owner"):
+            event_data.update(
+                session_owner=operation["session_owner"], session_target=operation.get("session_target"),
+                chat_id=operation.get("chat_id"), company_id=operation.get("company_id"),
+                connection_id=operation.get("connection_id"),
+            )
         if error:
             event_data["error"] = error
+        event_data = mask_audit_secrets(event_data)
+
+        # قيد الحدث في دفتر سجل اللاتراجعي قبل اعتماد التغييرات بالذاكرة لضمان الاتساق
+        try:
+            with open(AGENT_OPS_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(json.dumps(event_data, ensure_ascii=False) + "\n")
+                f.flush()
+        except Exception as exc:
+            if require_persisted:
+                raise AuditLogPersistenceError("تعذّر حفظ حدث العملية في سجل التدقيق الدائم.") from exc
 
         # إغلاق الأحداث السابقة المفتوحة وحساب المدة المنقضية بدقة لمنع بقاء أي شارة معلقة في الـ Timeline
-        if evt_list:
+        if update_status and evt_list:
             prev_evt = evt_list[-1]
             if prev_evt.get("status") in ("in_progress", "analyzing_request", "inspecting_data", "matching_references", "executing_write", "pending", "querying_odoo"):
-                prev_evt["status"] = "completed"
-                prev_evt["status_label"] = STATUS_LABELS_AR.get("completed", "اكتمل")
+                prev_status = status if event_type == "execution_stopped" else "completed"
+                prev_evt["status"] = prev_status
+                prev_evt["status_label"] = STATUS_LABELS_AR.get(prev_status, prev_status)
                 try:
                     prev_ts = datetime.fromisoformat(prev_evt["timestamp"])
                     curr_ts = datetime.fromisoformat(now_iso)
@@ -542,56 +648,208 @@ class AgentEventsService:
         if operation_id in self.operations:
             op = self.operations[operation_id]
             op["updated_at"] = now_iso
-            op["active_agent"] = to_agent or agent
-            op["status"] = status
-            op["status_label"] = STATUS_LABELS_AR.get(status, status)
-            if plan_id:
-                op["plan_id"] = plan_id
-            if plan:
-                op["plan"] = plan
-                op["pending_action"] = plan
-            if clarification:
-                op["clarification"] = clarification
-            if final_result:
-                op["result"] = _mask_safe_ref(final_result)
-            if error:
-                op["error"] = error
+            if update_status:
+                op["active_agent"] = to_agent or agent
+                op["status"] = status
+                op["status_label"] = STATUS_LABELS_AR.get(status, status)
+                if plan_id:
+                    op["plan_id"] = plan_id
+                if plan:
+                    op["plan"] = mask_audit_secrets(plan)
+                    op["pending_action"] = op["plan"]
+                if clarification:
+                    op["clarification"] = mask_audit_secrets(clarification)
+                if final_result:
+                    op["result"] = mask_audit_secrets(final_result)
+                if error:
+                    op["error"] = mask_audit_secrets(error)
 
-        # تحديث حالة الوكيل النشط
-        target_agent = normalize_agent_id(to_agent or agent)
-        if target_agent in self.agent_statuses:
-            self.agent_statuses[target_agent]["status_code"] = status
-            self.agent_statuses[target_agent]["status_label"] = STATUS_LABELS_AR.get(status, status)
-            self.agent_statuses[target_agent]["active_operation_id"] = operation_id
-            self.agent_statuses[target_agent]["last_active_at"] = now_iso
-            self.agent_statuses[target_agent]["last_task"] = description_ar
-
-        # إذا اكتملت العملية أو فشلت، إغلاق كافة الخطوات العالقة وتعود الوكلاء تدريجياً لحالة الجاهزية
-        if status in ("completed", "failed", "cancelled"):
-            for e in evt_list:
-                if e.get("status") in ("in_progress", "analyzing_request", "inspecting_data", "matching_references", "executing_write", "pending", "querying_odoo"):
-                    e["status"] = "completed" if status == "completed" else status
-                    e["status_label"] = STATUS_LABELS_AR.get(e["status"], e["status"])
-                    if not e.get("duration_ms"):
-                        e["duration_ms"] = 120
+        # تحديث حالة الوكيل النشط عند انتقالات دورة الحياة فقط
+        if update_status:
+            target_agent = normalize_agent_id(to_agent or agent)
             if target_agent in self.agent_statuses:
-                self.agent_statuses[target_agent]["active_operation_id"] = None
-                self.agent_statuses[target_agent]["status_code"] = "ready"
-                self.agent_statuses[target_agent]["status_label"] = "جاهز"
+                self.agent_statuses[target_agent]["status_code"] = status
+                self.agent_statuses[target_agent]["status_label"] = STATUS_LABELS_AR.get(status, status)
+                self.agent_statuses[target_agent]["active_operation_id"] = operation_id
+                self.agent_statuses[target_agent]["last_active_at"] = now_iso
+                self.agent_statuses[target_agent]["last_task"] = event_data["description_ar"]
 
-        # قيد الحدث في دفتر سجل اللاتراجعي لكافة وكلاء المنظومة
-        try:
-            with open(AGENT_OPS_LOG_FILE, "a", encoding="utf-8") as f:
-                f.write(json.dumps(event_data, ensure_ascii=False) + "\n")
-        except Exception:
-            pass
+            # إذا اكتملت العملية أو فشلت، إغلاق كافة الخطوات العالقة وتعود الوكلاء تدريجياً لحالة الجاهزية
+            if status in ("completed", "failed", "cancelled", "inconclusive", "partial"):
+                for e in evt_list:
+                    if e.get("status") in ("in_progress", "analyzing_request", "inspecting_data", "matching_references", "executing_write", "pending", "querying_odoo"):
+                        e["status"] = "completed" if status == "completed" else status
+                        e["status_label"] = STATUS_LABELS_AR.get(e["status"], e["status"])
+                        if not e.get("duration_ms"):
+                            e["duration_ms"] = 120
+                if target_agent in self.agent_statuses:
+                    self.agent_statuses[target_agent]["active_operation_id"] = None
+                    self.agent_statuses[target_agent]["status_code"] = "ready"
+                    self.agent_statuses[target_agent]["status_label"] = "جاهز"
 
         return event_data
+
+    def _record_execution_stop_locked(self, op, stopped, *, require_persisted: bool = False) -> bool:
+        persisted = True
+        try:
+            self._emit_event_locked(
+                operation_id=op["operation_id"], agent="seraj", event_type="execution_stopped", status=stopped.status,
+                description_ar=str(stopped), metadata={
+                    "stop_reason": stopped.reason, "write_dispatched": stopped.write_dispatched,
+                },
+                require_persisted=require_persisted,
+            )
+        except AuditLogPersistenceError:
+            persisted = False
+            now_iso = datetime.now(timezone.utc).isoformat()
+            op["updated_at"] = now_iso
+            op["status"] = stopped.status
+            op["status_label"] = STATUS_LABELS_AR.get(stopped.status, stopped.status)
+            if "seraj" in self.agent_statuses and self.agent_statuses["seraj"].get("active_operation_id") == op["operation_id"]:
+                self.agent_statuses["seraj"]["active_operation_id"] = None
+                self.agent_statuses["seraj"]["status_code"] = "ready"
+                self.agent_statuses["seraj"]["status_label"] = "جاهز"
+        op["execution_stop"] = stopped.reason
+        op["audit_persisted"] = persisted
+        return persisted
+
+    def _cancel_operation_locked(self, op, control, *, require_persisted: bool = False):
+        from execution_control import ExecutionStopped
+
+        operation_id = op["operation_id"]
+        if op.get("execution_stop"):
+            return dict(op)
+        if op.get("approval_started") and op.get("approval_operation_id") != operation_id:
+            return None
+        if control is not None:
+            stopped = control.stop()
+        elif (operation_id in self._local_operations and not op.get("approval_started")
+              and op.get("status") in {"waiting_approval", "waiting_user_clarification", "waiting_clarification"}):
+            stopped = ExecutionStopped("cancelled", "cancelled", False)
+        else:
+            stopped = None
+        if stopped is None:
+            return None
+        self._record_execution_stop_locked(op, stopped, require_persisted=require_persisted)
+        return dict(op)
+
+    def stop_execution(self, operation_id: str, stopped) -> None:
+        """Persist an accepted runtime stop once, even when the worker returns late."""
+        with self._lock:
+            op = self.operations.get(operation_id)
+            if op and not op.get("execution_stop"):
+                self._record_execution_stop_locked(op, stopped)
+
+    def request_execution_cancel(self, operation_id, control):
+        # The caller holds the execution registry lock. No session lock is taken here.
+        with self._lock:
+            op = self.operations.get(operation_id)
+            if not op:
+                return None
+            return self._cancel_operation_locked(op, control)
+
+    def record_user_decision(
+        self,
+        operation_id: str,
+        user_choice: str,
+        *,
+        approved_by: str = "Dashboard User",
+        chat_id: Optional[str] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Atomically record a conditional user choice without corrupting lifecycle states."""
+        from execution_control import active_execution
+
+        with active_execution(operation_id) as control:
+            with self._lock:
+                op = self.operations.get(operation_id)
+                if op is None:
+                    disk_op = self._search_operation_on_disk(operation_id)
+                    if disk_op is None:
+                        return False, "not_found", None
+                    if disk_op.get("status") in TERMINAL_OPERATION_STATUSES or disk_op.get("execution_stop"):
+                        return False, "terminal_state", dict(disk_op)
+                    return False, "historical_operation", dict(disk_op)
+
+                current_status = op.get("status")
+                if op.get("execution_stop") or (user_choice != "cancel" and control is not None and control.is_stopped):
+                    return False, "stopped", dict(op)
+                if current_status in TERMINAL_OPERATION_STATUSES:
+                    return False, "terminal_state", dict(op)
+                if op.get("approval_started") or current_status in {"executing_write", "verifying_result"}:
+                    return False, "approval_already_started", dict(op)
+                if operation_id not in self._local_operations and control is None:
+                    return False, "historical_operation", dict(op)
+
+                if user_choice == "cancel":
+                    if control is not None and control.is_finished:
+                        return False, "invalid_state", dict(op)
+                    can_cancel = control is not None or (
+                        operation_id in self._local_operations
+                        and current_status in {"waiting_approval", "waiting_user_clarification", "waiting_clarification"}
+                    )
+                    if not can_cancel:
+                        return False, "invalid_state", dict(op)
+                elif operation_id not in self._local_operations or current_status != "waiting_approval":
+                    return False, "invalid_state", dict(op)
+
+                evt_status = current_status or "waiting_approval"
+                self._emit_event_locked(
+                    operation_id=operation_id,
+                    agent="seraj",
+                    event_type=f"user_decision_{user_choice}",
+                    action=f"user_decision_{user_choice}",
+                    status=evt_status,
+                    description_ar=f"المستخدم اختار: {user_choice} (بواسطة {approved_by})",
+                    reasoning=f"المستخدم اختار: {user_choice} (بواسطة {approved_by})",
+                    metadata={
+                        "user_choice": user_choice,
+                        "approved_by": approved_by,
+                        "chat_id": chat_id,
+                    },
+                    update_status=False,
+                    require_persisted=True,
+                )
+
+                if user_choice == "cancel":
+                    cancelled = self._cancel_operation_locked(op, control, require_persisted=True)
+                    if cancelled is None:
+                        return False, "invalid_state", dict(op)
+                    audit_persisted = bool(cancelled.get("audit_persisted", True))
+                    cancel_status = str(cancelled.get("status") or "cancelled")
+                    reason = cancel_status if audit_persisted else f"{cancel_status}_audit_unpersisted"
+                    return True, reason, cancelled
+
+                recorded = dict(self.operations.get(operation_id) or op)
+                recorded["audit_persisted"] = True
+                return True, "recorded", recorded
+
+    def begin_conversation_approval(self, source_id: str, operation_id: Optional[str]) -> bool:
+        """Close the preview's cancellation window before a linked approval proceeds."""
+        from execution_control import active_execution
+
+        with active_execution(source_id) as control:
+            with self._lock:
+                source = self.operations.get(source_id)
+                if (not source or source_id not in self._local_operations or source.get("execution_stop")
+                        or (control is not None and control.is_stopped)
+                        or source.get("approval_started") or source["status"] != "waiting_approval"):
+                    return False
+                source["approval_started"] = True
+                source["approval_operation_id"] = operation_id
+                if source_id != operation_id:
+                    self._emit_event_locked(
+                        operation_id=source_id, agent="hares", event_type="preview_approval_started",
+                        status="completed", description_ar="أُغلقت المعاينة بعد بدء تنفيذ اعتماد مرتبط.",
+                        metadata={"approval_operation_id": operation_id},
+                    )
+                return True
 
     def update_operation_status(self, operation_id: str, status: str) -> None:
         """تحديث حالة العملية مباشرة بأمان داخل الذاكرة."""
         with self._lock:
             if operation_id in self.operations:
+                if self.operations[operation_id].get("execution_stop"):
+                    return
                 self.operations[operation_id]["status"] = status
                 self.operations[operation_id]["status_label"] = STATUS_LABELS_AR.get(status, status)
                 self.operations[operation_id]["updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -679,6 +937,9 @@ class AgentEventsService:
                                     "updated_at": evt.get("timestamp"),
                                     "user_query": evt.get("user_query", "عملية موثقة"),
                                     "operation_type": evt.get("operation_type", "operation"),
+                                "session_owner": evt.get("session_owner"),
+                                "session_target": evt.get("session_target"),
+                                "chat_id": evt.get("chat_id"),
                                     "status": evt.get("status", "completed"),
                                     "status_label": STATUS_LABELS_AR.get(evt.get("status", "completed"), "اكتمل"),
                                     "active_agent": evt.get("agent", "sijil"),
@@ -718,7 +979,7 @@ class AgentEventsService:
             ops.sort(key=lambda x: str(x.get("updated_at", "")), reverse=True)
             return ops[offset : offset + limit]
 
-    def operations_page(self, limit: int, offset: int, query: str, group: str):
+    def operations_page(self, limit: int, offset: int, query: str, group: str, *, visible=None):
         groups = {
             "completed": {"completed"}, "success": {"completed"},
             "pending": {"waiting_approval", "in_progress", "waiting_clarification", "running", "pending"},
@@ -729,11 +990,13 @@ class AgentEventsService:
         with self._lock:
             rows = []
             for op in self.operations.values():
+                if visible is not None and not visible(op):
+                    continue
                 if statuses and op.get("status") not in statuses:
                     continue
                 if needle:
                     text = [str(op.get(key) or "") for key in (
-                        "operation_id", "operation_type", "company_id", "company_name",
+                        "operation_id", "plan_id", "user_query", "operation_type", "company_id", "company_name",
                         "status", "status_label", "requester", "active_agent", "created_at",
                     )]
                     agent = AGENTS_REGISTRY.get(op.get("active_agent"), {})
@@ -743,12 +1006,18 @@ class AgentEventsService:
             rows.sort(key=lambda op: str(op.get("updated_at", "")), reverse=True)
             return rows[offset:offset + limit], len(rows)
 
-    def get_agents_overview(self) -> List[Dict[str, Any]]:
+    def get_agents_overview(self, *, visible=None) -> List[Dict[str, Any]]:
         """استرجاع بطاقات وهوية كافة الوكلاء الـ 8 وحالاتهم الحالية."""
         with self._lock:
+            events = self.operation_events
+            if visible is not None:
+                events = {key: value for key, value in events.items()
+                          if key in self.operations and visible(self.operations[key])}
             result = []
             for a_id, meta in AGENTS_REGISTRY.items():
                 st = self.agent_statuses.get(a_id, {})
+                if visible is not None and st.get("active_operation_id") not in events:
+                    st = {}
                 item = dict(meta)
                 item["status_code"] = st.get("status_code", "ready")
                 item["status_label"] = st.get("status_label", "جاهز")
@@ -758,19 +1027,19 @@ class AgentEventsService:
                 # حساب عدد الأحداث والعمليات الفعلية المرتبطة بهذا الوكيل
                 norm_a_id = normalize_agent_id(a_id)
                 agent_event_count = sum(
-                    1 for ev_list in self.operation_events.values()
+                    1 for ev_list in events.values()
                     for ev in ev_list if normalize_agent_id(ev.get("agent")) == norm_a_id
                 )
                 agent_op_count = sum(
-                    1 for ev_list in self.operation_events.values()
+                    1 for ev_list in events.values()
                     if any(normalize_agent_id(ev.get("agent")) == norm_a_id for ev in ev_list)
                 )
-                item["operation_count"] = max(st.get("operation_count", 0), agent_op_count)
-                item["event_count"] = max(st.get("event_count", 0), agent_event_count)
+                item["operation_count"] = agent_op_count if visible is not None else max(st.get("operation_count", 0), agent_op_count)
+                item["event_count"] = agent_event_count if visible is not None else max(st.get("event_count", 0), agent_event_count)
 
                 # جمع آخر الأنشطة والمهام الفعلية للوكيل من سجل الأحداث
                 recent_events = []
-                for ev_list in self.operation_events.values():
+                for ev_list in events.values():
                     for ev in ev_list:
                         if normalize_agent_id(ev.get("agent")) == norm_a_id:
                             recent_events.append({
@@ -807,6 +1076,7 @@ class AgentEventsService:
         """مسح كافة العمليات والأحداث من الذاكرة لإعادة الضبط النظيف."""
         with self._lock:
             self.operations.clear()
+            self._local_operations.clear()
             self.operation_events.clear()
             for st in self.agent_statuses.values():
                 st["status_code"] = "ready"

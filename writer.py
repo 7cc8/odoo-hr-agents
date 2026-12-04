@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import logging
 import os
@@ -27,9 +28,12 @@ from approval_schema import (
     ApprovalExpiredError,
     ApprovalReportMismatchError,
     ApprovalSchemaError,
+    claim_report_execution,
     validate_approval_against_report,
 )
-from odoo_write_gateway import EnvironmentGuardError
+from odoo_write_gateway import EnvironmentGuardError, verify_odoo_readback
+from execution_control import ExecutionStopped, check_execution, execution_scope
+from xmlrpc.client import Fault, ProtocolError
 
 DEFAULT_MAX_ROWS = 3
 DEFAULT_READ_RETRIES = 3
@@ -64,6 +68,7 @@ ROW_REFERENCE_CHANGED = "reference_changed_since_dry_run"
 ROW_COMPANY_ID_MISMATCH = "company_id_mismatch"
 ROW_MISSING_WORK_EMAIL = "missing_work_email"
 ROW_GUARD_BLOCKED = "environment_guard_blocked"
+ROW_WRITE_REJECTED = "write_rejected"
 ROW_OUTCOME_UNCERTAIN = "create_outcome_uncertain"
 ROW_STOPPED = "stopped_after_earlier_failure"
 
@@ -94,6 +99,8 @@ def retry_call(
     for attempt in range(1, max_attempts + 1):
         try:
             return fn()
+        except ExecutionStopped:
+            raise
         except Exception as exc:
             last_exc = exc
             if attempt < max_attempts:
@@ -176,22 +183,16 @@ def build_create_values(row: Dict[str, Any], ids: Dict[str, Optional[int]]) -> D
     return values
 
 
-def _verify_readback(values: Dict[str, Any], stored: Optional[Dict[str, Any]]) -> List[str]:
-    if not stored:
-        return ["readback returned no record"]
-    problems = []
-    if (stored.get("name") or "") != values["name"]:
-        problems.append("name differs")
-    if (stored.get("work_email") or "").strip().lower() != values["work_email"].strip().lower():
-        problems.append("work_email differs")
-    for key in ("company_id", "department_id", "job_id"):
-        if key in values and _m2o_id(stored.get(key)) != values[key]:
-            problems.append(f"{key} differs")
-    if "hiring_date" in values and values["hiring_date"]:
-        stored_date = stored.get("hiring_date")
-        if stored_date != values["hiring_date"]:
-            problems.append(f"hiring_date differs: expected {values['hiring_date']!r}, got {stored_date!r}")
-    return problems
+def writer_execution_status(rows):
+    """Project row evidence to the existing execution states."""
+    created = [row.get("verified") for row in rows if row.get("status") == STATUS_CREATED]
+    if (any(row.get("status") == STATUS_UNCERTAIN for row in rows)
+            or any(value is not True and value is not False for value in created)):
+        return "inconclusive"
+    confirmed = sum(value is True for value in created)
+    if confirmed and confirmed == len(rows):
+        return "completed"
+    return "partial" if confirmed else "failed"
 
 
 def _attempt_row(
@@ -235,8 +236,10 @@ def _attempt_row(
                 row, snapshot["companies"], snapshot["departments"], snapshot["jobs"]
             )
         )
+    except ExecutionStopped:
+        return rec(STATUS_NOT_ATTEMPTED, ROW_STOPPED), True
     except Exception as exc:
-        return rec(STATUS_FAILED, ROW_REVALIDATION_ERROR, [f"{type(exc).__name__}: {exc}"]), False
+        return rec(STATUS_FAILED, ROW_REVALIDATION_ERROR, [type(exc).__name__]), False
 
     if validation.get("final_status") != "accepted":
         return rec(
@@ -255,7 +258,7 @@ def _attempt_row(
         return rec(
             STATUS_FAILED,
             ROW_REFERENCE_CHANGED,
-            [f"{k}: dry-run={reported.get(k)!r} now={current[k]!r}" for k in changed],
+            [f"{k} changed since preview" for k in changed],
         ), False
 
     if current["company_id"] != target_company_id:
@@ -270,7 +273,7 @@ def _attempt_row(
         ), False
 
     values = build_create_values(row, current)
-    attempted = {"attempted_name": values["name"], "attempted_work_email": values["work_email"]}
+    attempted = {"attempted_name": values["name"]}
     if not values["work_email"].strip():
         return rec(STATUS_FAILED, ROW_MISSING_WORK_EMAIL, ["work_email is required for creation."], **attempted), False
 
@@ -279,32 +282,49 @@ def _attempt_row(
     context = {"allowed_company_ids": [target_company_id]}
     try:
         new_id = gateway.create_employee(values, context=context)
-    except EnvironmentGuardError as exc:
-        return rec(STATUS_FAILED, ROW_GUARD_BLOCKED, [str(exc)], **attempted), True
+    except ExecutionStopped as stopped:
+        if stopped.status == "inconclusive":
+            return rec(STATUS_UNCERTAIN, ROW_OUTCOME_UNCERTAIN, **attempted), True
+        return rec(STATUS_NOT_ATTEMPTED, ROW_STOPPED, **attempted), True
+    except EnvironmentGuardError:
+        return rec(STATUS_FAILED, ROW_GUARD_BLOCKED, ["The gateway blocked the write."], **attempted), True
+    except Fault:
+        return rec(STATUS_FAILED, ROW_WRITE_REJECTED, ["Odoo rejected the write."], **attempted), False
     except Exception as exc:
         return rec(
             STATUS_UNCERTAIN,
             ROW_OUTCOME_UNCERTAIN,
-            [f"{type(exc).__name__}: {exc}", "Search Odoo manually for this email/name before any retry."],
+            [type(exc).__name__, "Review the operation in Odoo before any retry."],
             **attempted,
         ), True
 
+    if type(new_id) is not int or new_id < 1:
+        return rec(STATUS_UNCERTAIN, ROW_OUTCOME_UNCERTAIN, ["Odoo did not confirm the created record."], **attempted), True
+
     extra: Dict[str, Any] = dict(attempted)
+    interrupted = False
     try:
         stored = retry_call(
-            lambda: gateway.read_employee(new_id, READBACK_FIELDS, context=context),
+            lambda: gateway.read_employee(new_id, ["id", *READBACK_FIELDS], context=context),
             max_attempts=read_retries,
             sleep_fn=sleep_fn,
         )
-        problems = _verify_readback(values, stored)
-        extra["verified"] = not problems
-        extra["verification_problems"] = problems
+        required = {"id": new_id, **{key: values[key] for key in READBACK_FIELDS if key in values}}
+        evidence = verify_odoo_readback(lambda: stored, required)
+        extra["verified"] = evidence["readback_verified"]
+        extra["verification_status"] = evidence["verification_status"]
+        extra["verification_problems"] = evidence.get("verification_fields", [])
+    except ExecutionStopped:
+        interrupted = True
+        extra["verification_status"] = "unavailable"
+        extra["verified"] = None
     except Exception as exc:
         extra["verified"] = None
-        extra["verification_error"] = f"{type(exc).__name__}: {exc}"
+        extra["verification_status"] = "unavailable"
+        extra["verification_error"] = type(exc).__name__
     record = rec(STATUS_CREATED, None, ["Created."], **extra)
     record["odoo_employee_id"] = new_id
-    return record, False
+    return record, interrupted
 
 
 def _normalize_iso_date(raw_val: Any, fallback: Optional[str] = None) -> Optional[str]:
@@ -693,6 +713,8 @@ def _execute_domain_record(
     job_candidates: Dict[str, int],
     leave_type_id: int,
     muwaffaq: Any = None,
+    *,
+    pinned=None,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
     """
     ينفّذ سجلاً واحداً من أي ورقة تشغيلية (3..13) باستخدام SAFE_WRITE_FIELDS المعتمدة فقط.
@@ -704,12 +726,19 @@ def _execute_domain_record(
 
     target_emp_id: Optional[int] = None
     m_trace: Optional[Dict[str, Any]] = None
-    if domain != "recruitment":
+    if pinned is not None:
+        target_emp_id = pinned.get("employee_id")
+    elif domain != "recruitment":
         target_emp_id, m_trace = _resolve_employee_id_for_row(
             emp_ident, emp_id_num, employee_id_map, repo_emp_candidates, muwaffaq=muwaffaq
         )
         if not target_emp_id:
             return None, m_trace, f"تعذر ربط الموظف '{emp_ident or emp_id_num}' بسجل موجود في أودو."
+
+    def submit(model, values, item, trace):
+        if pinned is not None:
+            return {"model": model, "values": values}, trace, None
+        return {**item, "id": gateway.create_record(model, values)}, trace, None
 
     if domain == "contract":
         wage_val = _safe_float(fields.get("wage") or fields.get("total_salary"), 0.0)
@@ -733,8 +762,7 @@ def _execute_domain_record(
         other = _safe_float(fields.get("other_allowance"), 0.0)
         if housing or transport or other:
             payload["notes"] = f"نوع العقد: {fields.get('contract_type', 'محدد المدة')} | سكن: {housing} | نقل: {transport} | أخرى: {other}"
-        rec_id = gateway.create_record("hr.contract", payload)
-        return {"domain": domain, "model": "hr.contract", "id": rec_id, "employee_id": target_emp_id, "wage": wage_val, "name": payload["name"]}, m_trace, None
+        return submit("hr.contract", payload, {"domain": domain, "model": "hr.contract", "employee_id": target_emp_id, "wage": wage_val, "name": payload["name"]}, m_trace)
 
     if domain == "payroll":
         d_from = _normalize_iso_date(fields.get("month"), today_str[:7] + "-01")
@@ -750,8 +778,7 @@ def _execute_domain_record(
                 f"صافي متوقع: {fields.get('net_salary', '')}"
             ),
         }
-        rec_id = gateway.create_record("hr.payslip", payload)
-        return {"domain": domain, "model": "hr.payslip", "id": rec_id, "employee_id": target_emp_id, "name": payload["name"]}, m_trace, None
+        return submit("hr.payslip", payload, {"domain": domain, "model": "hr.payslip", "employee_id": target_emp_id, "name": payload["name"]}, m_trace)
 
     if domain == "timeoff":
         d_from = _normalize_iso_date(fields.get("start_date"), today_str)
@@ -767,8 +794,7 @@ def _execute_domain_record(
             "number_of_days": max(0.5, days),
             "company_id": effective_company_id,
         }
-        rec_id = gateway.create_record("hr.leave", payload)
-        return {"domain": domain, "model": "hr.leave", "id": rec_id, "employee_id": target_emp_id, "days": days, "name": payload["name"]}, m_trace, None
+        return submit("hr.leave", payload, {"domain": domain, "model": "hr.leave", "employee_id": target_emp_id, "days": days, "name": payload["name"]}, m_trace)
 
     if domain == "attendance":
         month_base = _normalize_iso_date(fields.get("month"), today_str)
@@ -777,8 +803,7 @@ def _execute_domain_record(
             "check_in": f"{month_base} 08:00:00",
             "check_out": f"{month_base} 16:00:00",
         }
-        rec_id = gateway.create_record("hr.attendance", payload)
-        return {"domain": domain, "model": "hr.attendance", "id": rec_id, "employee_id": target_emp_id, "name": f"حضور {month_base[:7]} - {emp_ident}"}, m_trace, None
+        return submit("hr.attendance", payload, {"domain": domain, "model": "hr.attendance", "employee_id": target_emp_id, "name": f"حضور {month_base[:7]} - {emp_ident}"}, m_trace)
 
     if domain == "overtime":
         ot_date = _normalize_iso_date(fields.get("date"), today_str)
@@ -792,8 +817,7 @@ def _execute_domain_record(
             "company_id": effective_company_id,
             "note": f"نوع الإضافي: {fields.get('overtime_type', 'عادي')} | ساعات: {hours} | مستحق: {amt} | مبرر: {fields.get('reason', '')}",
         }
-        rec_id = gateway.create_record("hr.payslip", payload)
-        return {"domain": domain, "model": "hr.payslip", "id": rec_id, "employee_id": target_emp_id, "hours": hours, "name": payload["name"]}, m_trace, None
+        return submit("hr.payslip", payload, {"domain": domain, "model": "hr.payslip", "employee_id": target_emp_id, "hours": hours, "name": payload["name"]}, m_trace)
 
     if domain == "loan":
         amt = _safe_float(fields.get("loan_amount"), 0.0)
@@ -809,20 +833,10 @@ def _execute_domain_record(
             "date": _normalize_iso_date(fields.get("start_date"), today_str),
             "company_id": effective_company_id,
         }
-        rec_id = gateway.create_record("hr.loan", payload)
-        return {"domain": domain, "model": "hr.loan", "id": rec_id, "employee_id": target_emp_id, "loan_amount": amt, "name": payload["name"]}, m_trace, None
+        return submit("hr.loan", payload, {"domain": domain, "model": "hr.loan", "employee_id": target_emp_id, "loan_amount": amt, "name": payload["name"]}, m_trace)
 
     if domain == "disciplinary":
-        v_date = _normalize_iso_date(fields.get("violation_date"), today_str)
-        payload = {
-            "name": f"{fields.get('penalty_type') or 'جزاء إداري'} - {emp_ident or target_emp_id}",
-            "employee_id": target_emp_id,
-            "date": v_date,
-            "description": f"المخالفة: {fields.get('reason', '')} | أيام الخصم: {fields.get('deduction_days', 0)} | تاريخ التحقيق: {fields.get('investigation_date', '')}",
-            "company_id": effective_company_id,
-        }
-        rec_id = gateway.create_record("hr.disciplinary", payload)
-        return {"domain": domain, "model": "hr.disciplinary", "id": rec_id, "employee_id": target_emp_id, "name": payload["name"]}, m_trace, None
+        return None, m_trace, "تعذّر إثبات عقد كتابة الجزاءات لهذا القالب. استخدم خدمة معاينة الجزاءات لقاعدة تدعم الموديول المخصص."
 
     if domain == "end_of_service":
         h_date = _normalize_iso_date(fields.get("hire_date"), today_str)
@@ -835,8 +849,7 @@ def _execute_domain_record(
             "company_id": effective_company_id,
             "note": f"السبب: {fields.get('reason', '')} | المكافأة: {fields.get('eos_amount', '')} | الصافي: {fields.get('net_settlement', '')}",
         }
-        rec_id = gateway.create_record("hr.payslip", payload)
-        return {"domain": domain, "model": "hr.payslip", "id": rec_id, "employee_id": target_emp_id, "name": payload["name"]}, m_trace, None
+        return submit("hr.payslip", payload, {"domain": domain, "model": "hr.payslip", "employee_id": target_emp_id, "name": payload["name"]}, m_trace)
 
     if domain == "appraisal":
         yr = str(fields.get("year") or today_str[:4]).strip()
@@ -847,15 +860,18 @@ def _execute_domain_record(
             "company_id": effective_company_id,
             "note": f"السنة: {yr} | النوع: {fields.get('type', '')} | المقيّم: {fields.get('manager', '')} | التقدير: {fields.get('rating', '')} | الدرجة: {fields.get('total_score', '')} | التوصية: {fields.get('recommendation', '')}",
         }
-        rec_id = gateway.create_record("hr.appraisal", payload)
-        return {"domain": domain, "model": "hr.appraisal", "id": rec_id, "employee_id": target_emp_id, "name": f"تقييم {yr} - {emp_ident}"}, m_trace, None
+        return submit("hr.appraisal", payload, {"domain": domain, "model": "hr.appraisal", "employee_id": target_emp_id, "name": f"تقييم {yr} - {emp_ident}"}, m_trace)
 
     if domain == "recruitment":
         cand_name = str(fields.get("name") or emp_ident or "مرشح جديد").strip()
         job_title = str(fields.get("job") or fields.get("job_title") or "").strip()
         dept_title = str(fields.get("dept") or fields.get("department") or "").strip()
-        j_id, jt = _resolve_with_muwaffaq(job_title, job_candidates, entity_type="job", muwaffaq=muwaffaq) if job_title else (None, None)
-        d_id, dt = _resolve_with_muwaffaq(dept_title, dept_candidates, entity_type="department", muwaffaq=muwaffaq) if dept_title else (None, None)
+        if pinned is not None:
+            j_id, d_id = pinned.get("job_id"), pinned.get("department_id")
+            jt = dt = None
+        else:
+            j_id, jt = _resolve_with_muwaffaq(job_title, job_candidates, entity_type="job", muwaffaq=muwaffaq) if job_title else (None, None)
+            d_id, dt = _resolve_with_muwaffaq(dept_title, dept_candidates, entity_type="department", muwaffaq=muwaffaq) if dept_title else (None, None)
         payload = {
             "partner_name": cand_name,
             "company_id": effective_company_id,
@@ -871,20 +887,12 @@ def _execute_domain_record(
             payload["job_id"] = j_id
         if d_id:
             payload["department_id"] = d_id
-        rec_id = gateway.create_record("hr.applicant", payload)
-        return {"domain": domain, "model": "hr.applicant", "id": rec_id, "name": cand_name, "job": job_title}, (jt or dt), None
+        if pinned is not None and pinned.get("stage_id"):
+            payload["stage_id"] = pinned["stage_id"]
+        return submit("hr.applicant", payload, {"domain": domain, "model": "hr.applicant", "name": cand_name, "job": job_title}, (jt or dt))
 
     if domain == "gr":
-        tx_date = _normalize_iso_date(fields.get("iqama_greg") or fields.get("passport_exp"), today_str)
-        payload = {
-            "name": f"معاملة حكومية ({fields.get('tx_type', 'مقيم/قوى')}) - {emp_ident or target_emp_id}",
-            "employee_id": target_emp_id,
-            "date": tx_date,
-            "description": f"الحالة: {fields.get('status', '')} | جواز: {fields.get('passport_num', '')} | رقم الحدود: {fields.get('border_num', '')} | الرسوم: {fields.get('gov_fees', 0)}",
-            "company_id": effective_company_id,
-        }
-        rec_id = gateway.create_record("hr.disciplinary", payload)
-        return {"domain": domain, "model": "hr.disciplinary", "id": rec_id, "employee_id": target_emp_id, "name": payload["name"]}, m_trace, None
+        return None, m_trace, "تعذّر إثبات عقد كتابة المعاملات الحكومية لهذا القالب. استخدم خدمة المعاملات الحكومية."
 
     return None, m_trace, f"نطاق غير مدعوم للتنفيذ التلقائي: {domain}"
 
@@ -1032,6 +1040,254 @@ def _setup_onboarding_post_requisites(
     return summary
 
 
+def _excel_name(value):
+    return str(value or "").strip().casefold()
+
+
+def _exact_excel_reference(value, records):
+    name = _excel_name(value)
+    if not name:
+        return None
+    matches = {ref["id"] for ref in records if type(ref.get("id")) is int and ref["id"] > 0
+               and name in {_excel_name(ref.get("name")), _excel_name(ref.get("complete_name"))}}
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
+_EXCEL_REFS = {
+    "company_id": ("res.company", "companies"),
+    "department_id": ("hr.department", "departments"),
+    "job_id": ("hr.job", "jobs"),
+    "employee_id": ("hr.employee", "employees"),
+    "stage_id": ("hr.recruitment.stage", "stages"),
+    "holiday_status_id": ("hr.leave.type", "leave_types"),
+}
+_EXCEL_ENTITIES = {
+    "res.company": "منشأة", "hr.department": "قسم", "hr.job": "وظيفة",
+    "hr.employee": "موظف", "hr.applicant": "طلب توظيف", "hr.contract": "عقد",
+    "hr.payslip": "مسير", "hr.leave": "إجازة", "hr.attendance": "حضور",
+    "hr.loan": "سلفة", "hr.appraisal": "تقييم",
+}
+
+
+def prepare_excel_writes(report, repository, company_id):
+    """Freeze Excel write payloads and dependencies in the dry-run rows."""
+    rows = report["rows"]
+    snapshot = repository.get_live_reference_snapshot()
+    jobs = [ref for ref in snapshot.get("jobs", [])
+            if _m2o_id(ref.get("company_id")) in (None, company_id)]
+    departments = [ref for ref in snapshot.get("departments", [])
+                   if _m2o_id(ref.get("company_id")) in (None, company_id)]
+    company_names = {_excel_name(ref.get("name")) for ref in snapshot.get("companies", []) if ref.get("id") == company_id}
+    stage_names = {
+        "معتمد ومباشر": "contract signed", "عقد موقع": "contract signed",
+        "عرض عمل مرسل": "contract proposal", "عرض عمل": "contract proposal",
+        "مقابلة مجدولة": "first interview", "مقابلة أولى": "first interview",
+        "مقابلة ثانية": "second interview", "مقبول مبدئياً": "qualification",
+        "تأهيل": "qualification", "جديد": "new",
+    }
+    stages = repository.get_recruitment_stages() if any(
+        row["domain"] == "recruitment" and row["fields"].get("status", {}).get("value") for row in rows
+    ) else []
+    leave_types = repository.get_leave_types() if any(row["domain"] == "timeoff" for row in rows) else []
+    planned_refs = {}
+    reference_names = {
+        key: {ref["id"]: ref.get("name") for ref in records}
+        for key, records in (("departments", departments), ("jobs", jobs), ("stages", stages), ("leave_types", leave_types))
+    }
+
+    for row in rows:
+        if row["final_status"] != "accepted":
+            continue
+        fields = {key: spec["value"] for key, spec in row["fields"].items()}
+        domain = row["domain"]
+        resolved = row["resolved_ids"]
+        key = row["row_hash"]
+        steps = []
+        reasons = []
+
+        def add(model, values, name, step_id):
+            labels = {}
+            for field in values.keys() & _EXCEL_REFS.keys():
+                bucket = _EXCEL_REFS[field][1]
+                if type(values[field]) is int and (label := reference_names.get(bucket, {}).get(values[field])):
+                    labels[field] = label
+            steps.append({"id": step_id, "model": model, "values": values, "name": name, "reference_names": labels})
+            label = _EXCEL_ENTITIES[model]
+            links = ", ".join(f"#{value}" if type(value) is int else str(value["step"]).split(":")[-1]
+                              for field, value in values.items() if field in _EXCEL_REFS)
+            reasons.append(f"إنشاء {label}: {name}" + (f" · المراجع المعتمدة {links}" if links else ""))
+            return {"step": step_id}
+
+        def reference(model, value, matched_id):
+            if matched_id:
+                return matched_id
+            if not value:
+                return None
+            ref_key = (model, _excel_name(value))
+            if ref_key in planned_refs:
+                return planned_refs[ref_key]
+            ref = add(model, {"name": value, "company_id": company_id}, value, f"{key}:{model}")
+            planned_refs[ref_key] = ref
+            return ref
+
+        try:
+            if domain == "company":
+                name = str(fields.get("name_ar") or fields.get("name_en") or fields.get("name") or "").strip()
+                if not name:
+                    raise ValueError("اسم المنشأة مطلوب.")
+                matched = resolved.get("company_id")
+                if matched == company_id:
+                    reasons.append(f"استخدام المنشأة المعتمدة #{company_id} دون كتابة.")
+                elif matched is None:
+                    add("res.company", {"name": name}, name, f"{key}:company")
+                else:
+                    raise ValueError("المنشأة ليست ضمن نطاق هذا الفحص.")
+            elif domain in ("employee", "recruitment"):
+                company_name = _excel_name(fields.get("company"))
+                if (domain == "employee" and company_name and company_name not in company_names
+                        and (resolved.get("company_id") != company_id
+                             or "default_company_fallback" in row.get("parser_warnings", []))):
+                    raise ValueError("يجب اختيار منشأة الموظف القائمة أو تأسيسها أولاً ثم إعادة الفحص لها.")
+                if domain == "employee" and resolved.get("company_id") not in (None, company_id):
+                    raise ValueError("منشأة الموظف تختلف عن المنشأة المعتمدة.")
+                title = str(fields.get("job_title") or fields.get("job") or "").strip()
+                department = str(fields.get("department") or fields.get("dept") or "").strip()
+                # Bind existing records from this scoped snapshot. A planned create must
+                # be explicit even when the same label appears in a later row.
+                job_id = reference("hr.job", title, resolved.get("job_id") if any(
+                    ref["id"] == resolved.get("job_id") for ref in jobs
+                ) else _exact_excel_reference(title, jobs))
+                dept_id = reference("hr.department", department, resolved.get("department_id") if any(
+                    ref["id"] == resolved.get("department_id") for ref in departments
+                ) else _exact_excel_reference(department, departments))
+                name = str(fields.get("name") or fields.get("name_en") or "").strip()
+                if not name:
+                    raise ValueError("الاسم مطلوب للإنشاء.")
+                if domain == "employee":
+                    values = {"name": name, "company_id": company_id}
+                    for dest, val in {
+                        "work_email": fields.get("work_email") or fields.get("email"),
+                        "mobile_phone": fields.get("mobile_phone") or fields.get("phone"),
+                        "job_title": title,
+                        "identification_id": fields.get("id_number") or fields.get("iqama"),
+                        "birthday": _normalize_iso_date(fields.get("birthday")),
+                        "gender": {"male": "male", "ذكر": "male", "m": "male", "female": "female",
+                                   "أنثى": "female", "انثى": "female", "f": "female"}.get(_excel_name(fields.get("gender"))),
+                        "job_id": job_id, "department_id": dept_id,
+                    }.items():
+                        if val:
+                            values[dest] = val
+                    add("hr.employee", values, name, f"{key}:employee")
+                else:
+                    if not title:
+                        raise ValueError("المسمى الوظيفي مطلوب لإنشاء طلب التوظيف.")
+                    status = str(fields.get("status") or "").strip()
+                    stage_id = _exact_excel_reference(stage_names.get(status, status), stages) if status else None
+                    if status and not stage_id:
+                        raise ValueError("مرحلة التوظيف المحددة غير متاحة أو غير فريدة.")
+                    if not status:
+                        reasons.append("لم تُحدَّد مرحلة. يستخدم Odoo مرحلته الافتراضية عند الإنشاء.")
+                    item, _, error = _execute_domain_record(
+                        domain, fields, None, None, company_id, {}, {}, {}, {}, 0,
+                        pinned={"job_id": job_id, "department_id": dept_id, "stage_id": stage_id},
+                    )
+                    if error or item is None:
+                        raise ValueError(error)
+                    add(item["model"], item["values"], name, f"{key}:{domain}")
+            else:
+                employee = resolved.get("employee_match_id")
+                if isinstance(employee, str) and employee.startswith("pending_emp_"):
+                    employee = {"step": employee.removeprefix("pending_emp_") + ":employee"}
+                if not employee:
+                    raise ValueError("يلزم تثبيت الموظف في المعاينة.")
+                leave_id = 0
+                if domain == "timeoff":
+                    leave_id = _exact_excel_reference(fields.get("leave_type") or "إجازة سنوية", leave_types)
+                    if not leave_id:
+                        raise ValueError("نوع الإجازة المحدد غير متاح أو غير فريد.")
+                item, _, error = _execute_domain_record(
+                    domain, fields, None, None, company_id, {}, {}, {}, {}, leave_id,
+                    pinned={"employee_id": employee},
+                )
+                if error or item is None:
+                    raise ValueError(error)
+                add(item["model"], item["values"], row["display_name"], f"{key}:{domain}")
+        except ValueError as exc:
+            # Do not let a rejected row become the producer of a dependent write.
+            for step in steps:
+                model = step["model"]
+                if model in ("hr.job", "hr.department"):
+                    planned_refs.pop((model, _excel_name(step["name"])), None)
+            row.update(final_status="rejected", failure_code="excel_preview_target_unresolved")
+            row["reasons"].append(str(exc))
+        else:
+            row["approved_writes"] = steps
+            row["reasons"].extend(reasons)
+
+    from collections import Counter
+
+    report["summary"]["status_counts"] = dict(Counter(row["final_status"] for row in rows))
+    for sheet in report["summary"].get("sheets_processed", []):
+        counts = Counter(row["final_status"] for row in rows if row["sheet_name"] == sheet["sheet_name"])
+        sheet.update(accepted=counts["accepted"], rejected=counts["rejected"])
+
+
+def _verify_excel_writes(accepted_rows, repository, company_id):
+    """Verify IDs from the preview without resolving labels to new records."""
+    from odoo_write_gateway import ALLOWED_WRITE_MODELS, SAFE_WRITE_FIELDS
+
+    if type(company_id) is not int or company_id < 1:
+        raise WriterAbort(ABORT_INVALID_COMPANY_ID, "A template report requires a pinned company.")
+    references = {}
+    planned_names = {}
+    producers = {}
+    for row in accepted_rows:
+        steps = row.get("approved_writes")
+        if not isinstance(steps, list) or (not steps and (row.get("domain") != "company"
+                or row.get("resolved_ids", {}).get("company_id") != company_id)):
+            raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "The report lacks approved write steps. Create a new preview.")
+        for step in steps:
+            key, model, values = step["id"], step["model"], step["values"]
+            if (key in producers or model not in _EXCEL_ENTITIES or model not in ALLOWED_WRITE_MODELS
+                    or values.keys() - SAFE_WRITE_FIELDS):
+                raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "An approved write step is invalid.")
+            for field in values.keys() & _EXCEL_REFS.keys():
+                ref = values[field]
+                ref_model, bucket = _EXCEL_REFS[field]
+                if field == "company_id" and (type(ref) is not int or ref != company_id):
+                    raise WriterAbort(ABORT_ENVIRONMENT_MISMATCH, "Write target differs from the approved company.")
+                if type(ref) is int and ref > 0:
+                    references.setdefault(bucket, {})[ref] = step.get("reference_names", {}).get(field)
+                elif not isinstance(ref, dict) or set(ref) != {"step"} or producers.get(ref["step"]) != ref_model:
+                    raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "An approved dependency is missing.")
+            producers[key] = model
+            if model in ("hr.department", "hr.job", "res.company"):
+                _, bucket = next(ref for ref in _EXCEL_REFS.values() if ref[0] == model)
+                planned_names.setdefault(bucket, set()).add(_excel_name(values["name"]))
+
+    needs_snapshot = bool((references.keys() | planned_names.keys()) & {"companies", "departments", "jobs"})
+    snapshot = repository.get_live_reference_snapshot() if needs_snapshot else {}
+    if "stages" in references:
+        snapshot["stages"] = repository.get_recruitment_stages()
+    if "leave_types" in references:
+        snapshot["leave_types"] = repository.get_leave_types()
+    if "employees" in references:
+        snapshot["employees"] = [
+            record for employee_id in sorted(references["employees"])
+            if (record := repository.get_employee(employee_id)) and _m2o_id(record.get("company_id")) == company_id
+        ]
+    for bucket, expected in references.items():
+        existing = {ref["id"]: ref.get("name") for ref in snapshot.get(bucket, [])
+                    if bucket not in ("departments", "jobs")
+                    or _m2o_id(ref.get("company_id")) in (None, company_id)}
+        if any(ref_id not in existing or (name is not None and existing[ref_id] != name)
+               for ref_id, name in expected.items()):
+            raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "An approved reference changed or is unavailable. Create a new preview.")
+    for bucket, names in planned_names.items():
+        if any(_excel_name(record.get("name")) in names for record in snapshot.get(bucket, [])):
+            raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "A record planned for creation already exists. Create a new preview.")
+
+
 def execute_master_onboarding_sheets(
     input_path: Optional[Path],
     accepted_rows: List[Dict[str, Any]],
@@ -1041,327 +1297,99 @@ def execute_master_onboarding_sheets(
     event_emitter: Any = None,
     operation_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """
-    ينفّذ جميع الأوراق الـ 13 المعبّأة في مصنف الماستر (Master Workbook) بالترتيب الاعتمادي الصارم:
-    1_Company_Setup -> 2_Employees -> 3_Contracts -> الأوراق التشغيلية (4..13).
-    """
-    from excel_template_validator import (
-        MASTER_SHEET_ORDER,
-        TEMPLATE_SPECS,
-        _resolve_sheet_domain,
-        is_auxiliary_sheet,
-    )
-
-    muwaffaq = _get_muwaffaq_instance()
-    created_count = 0
-    failed_count = 0
-    created_items: List[Dict[str, Any]] = []
-    muwaffaq_matches: List[Dict[str, Any]] = []
-    sheets_exec_summary: Dict[str, Dict[str, Any]] = {}
-    execution_order: List[str] = []
-
-    comp_candidates: Dict[str, int] = {}
-    dept_candidates: Dict[str, int] = {}
-    job_candidates: Dict[str, int] = {}
-    repo_emp_candidates: Dict[str, int] = {}
-    employee_id_map: Dict[str, int] = {}
-
-    try:
-        for c in (repository.get_companies() if hasattr(repository, "get_companies") else []):
-            if c.get("name") and c.get("id") is not None:
-                comp_candidates[str(c["name"]).strip()] = int(c["id"])
-                comp_candidates[str(c["name"]).strip().lower()] = int(c["id"])
-    except Exception:
-        pass
-
-    effective_company_id = int(target_company_id or 1)
-
-    def _refresh_org_caches(cid: int) -> None:
-        try:
-            for d in (repository.get_departments(cid) if hasattr(repository, "get_departments") else []):
-                if d.get("name") and d.get("id") is not None:
-                    dept_candidates[str(d["name"]).strip()] = int(d["id"])
-                    dept_candidates[str(d["name"]).strip().lower()] = int(d["id"])
-        except Exception:
-            pass
-        try:
-            for j in (repository.get_jobs(cid) if hasattr(repository, "get_jobs") else []):
-                if j.get("name") and j.get("id") is not None:
-                    job_candidates[str(j["name"]).strip()] = int(j["id"])
-                    job_candidates[str(j["name"]).strip().lower()] = int(j["id"])
-        except Exception:
-            pass
-
-    _refresh_org_caches(effective_company_id)
-
-    try:
-        for e in (repository.get_employees() if hasattr(repository, "get_employees") else []):
-            if e.get("name") and e.get("id") is not None:
-                eid = int(e["id"])
-                repo_emp_candidates[str(e["name"]).strip()] = eid
-                repo_emp_candidates[str(e["name"]).strip().lower()] = eid
-                if e.get("identification_id"):
-                    repo_emp_candidates[str(e["identification_id"]).strip()] = eid
-    except Exception:
-        pass
-
-    leave_type_id = 1
-    try:
-        if hasattr(repository, "_models") and repository._models:
-            lt_recs = repository._models.execute_kw(
-                repository.db, repository.uid, repository.api_key,
-                "hr.leave.type", "search_read", [[]], {"fields": ["id"], "limit": 1}
-            )
-            if lt_recs:
-                leave_type_id = int(lt_recs[0]["id"])
-    except Exception:
-        pass
-
-    # تجميع الصفوف المقبولة حسب النطاق التخصصي
-    rows_by_domain: Dict[str, List[Dict[str, Any]]] = {}
-    has_domain_tagged_rows = any(r.get("domain") or r.get("sheet_name") for r in accepted_rows)
-
-    if has_domain_tagged_rows:
-        for r in accepted_rows:
-            dom = r.get("domain") or (_resolve_sheet_domain(str(r.get("sheet_name") or "")) if r.get("sheet_name") else None) or "employee"
-            raw_fields = r.get("fields", {})
-            flat_fields: Dict[str, Any] = {}
-            for k, v in raw_fields.items():
-                flat_fields[k] = v.get("value") if isinstance(v, dict) else v
-            rows_by_domain.setdefault(dom, []).append({
-                "fields": flat_fields,
-                "sheet_name": r.get("sheet_name") or dom,
-                "row_number": r.get("excel_row_number") or r.get("row_number"),
-                "resolved_ids": r.get("resolved_ids", {}),
-            })
-    elif input_path and input_path.exists():
-        import openpyxl
-        wb = openpyxl.load_workbook(input_path, data_only=True)
-        for s_name in wb.sheetnames:
-            if is_auxiliary_sheet(s_name):
-                continue
-            dom = _resolve_sheet_domain(s_name)
-            if not dom or dom not in TEMPLATE_SPECS:
-                continue
-            extracted = _extract_raw_sheet_rows(wb[s_name], TEMPLATE_SPECS[dom])
-            for er in extracted:
-                rows_by_domain.setdefault(dom, []).append({
-                    "fields": er.get("fields", {}),
-                    "sheet_name": s_name,
-                    "row_number": er.get("excel_row_number"),
-                    "resolved_ids": {},
-                })
-
-    # التنفيذ بالترتيب الاعتمادي الصارم (1..13)
-    for dom, _aliases in MASTER_SHEET_ORDER:
-        dom_rows = rows_by_domain.get(dom, [])
-        if not dom_rows:
-            continue
-
-        execution_order.append(dom)
-        sheet_label = dom_rows[0].get("sheet_name") or dom
-        bucket = sheets_exec_summary.setdefault(sheet_label, {"domain": dom, "created": 0, "failed": 0, "items": []})
-
-        if event_emitter and operation_id:
-            event_emitter.emit_event(
-                operation_id=operation_id,
-                agent="katib",
-                event_type="sheet_execution_started",
-                action=f"execute_sheet_{dom}",
-                description_ar=f"كاتب يبدأ تنفيذ ورقة «{sheet_label}» ({len(dom_rows)} صفاً) وفق الترتيب الاعتمادي...",
-                metadata={"domain": dom, "sheet": sheet_label, "rows": len(dom_rows)},
-            )
-
-        if dom == "company":
-            for entry in dom_rows:
-                flds = entry["fields"]
-                comp_name = str(flds.get("name_ar") or flds.get("name_en") or flds.get("name") or "").strip()
-                if not comp_name:
-                    failed_count += 1
-                    bucket["failed"] += 1
-                    continue
-                existing_cid, m_trace = _resolve_with_muwaffaq(comp_name, comp_candidates, entity_type="company", muwaffaq=muwaffaq)
-                if m_trace:
-                    muwaffaq_matches.append(m_trace)
-                if existing_cid is not None:
-                    effective_company_id = existing_cid
-                    _refresh_org_caches(effective_company_id)
-                    item = {"domain": "company", "model": "res.company", "id": existing_cid, "name": comp_name, "reused": True}
-                    created_items.append(item)
-                    bucket["items"].append(item)
-                    created_count += 1
-                    bucket["created"] += 1
-                else:
-                    comp_vals: Dict[str, Any] = {"name": comp_name}
-                    if flds.get("vat_number"):
-                        comp_vals["vat"] = str(flds["vat_number"]).strip()
-                    if flds.get("city"):
-                        comp_vals["city"] = str(flds["city"]).strip()
-                    try:
-                        new_cid = int(gateway.create_record("res.company", comp_vals))
-                        effective_company_id = new_cid
-                        comp_candidates[comp_name] = new_cid
-                        comp_candidates[comp_name.lower()] = new_cid
-                        _refresh_org_caches(effective_company_id)
-                        item = {"domain": "company", "model": "res.company", "id": new_cid, "name": comp_name}
-                        created_items.append(item)
-                        bucket["items"].append(item)
-                        created_count += 1
-                        bucket["created"] += 1
-                    except Exception as exc:
-                        logger.warning(f"Failed creating company '{comp_name}': {exc}")
-                        failed_count += 1
-                        bucket["failed"] += 1
-            continue
-
-        if dom == "employee":
-            for entry in dom_rows:
-                flds = entry["fields"]
-                resolved = entry.get("resolved_ids", {})
-                emp_name = str(flds.get("name") or flds.get("name_en") or "").strip()
-                if not emp_name:
-                    failed_count += 1
-                    bucket["failed"] += 1
-                    continue
-
-                comp_name = str(flds.get("company") or "").strip()
-                dept_name = str(flds.get("department") or "").strip()
-                job_title = str(flds.get("job_title") or flds.get("job") or "").strip()
-
-                def _real_int_id(val: Any) -> Optional[int]:
-                    if isinstance(val, int) and val > 0:
-                        return val
-                    if isinstance(val, str) and val.strip().isdigit():
-                        return int(val.strip())
-                    return None
-
-                c_id = _real_int_id(resolved.get("company_id"))
-                if not c_id and comp_name:
-                    c_id, ct = _resolve_with_muwaffaq(comp_name, comp_candidates, entity_type="company", muwaffaq=muwaffaq)
-                    if ct:
-                        muwaffaq_matches.append(ct)
-                c_id = int(c_id or effective_company_id)
-
-                d_id = _real_int_id(resolved.get("department_id"))
-                if not d_id and dept_name:
-                    d_id, dt = _resolve_with_muwaffaq(dept_name, dept_candidates, entity_type="department", muwaffaq=muwaffaq)
-                    if dt:
-                        muwaffaq_matches.append(dt)
-                    if not d_id:
-                        try:
-                            d_id = int(gateway.create_record("hr.department", {"name": dept_name, "company_id": c_id}))
-                            dept_candidates[dept_name] = d_id
-                            dept_candidates[dept_name.lower()] = d_id
-                        except Exception:
-                            d_id = None
-
-                j_id = _real_int_id(resolved.get("job_id"))
-                if not j_id and job_title:
-                    j_id, jt = _resolve_with_muwaffaq(job_title, job_candidates, entity_type="job", muwaffaq=muwaffaq)
-                    if jt:
-                        muwaffaq_matches.append(jt)
-                    if not j_id:
-                        try:
-                            j_id = int(gateway.create_record("hr.job", {"name": job_title, "company_id": c_id}))
-                            job_candidates[job_title] = j_id
-                            job_candidates[job_title.lower()] = j_id
-                        except Exception:
-                            j_id = None
-
-                vals: Dict[str, Any] = {"name": emp_name, "company_id": c_id}
-                email = str(flds.get("work_email") or flds.get("email") or "").strip()
-                mobile = str(flds.get("mobile_phone") or flds.get("mobile") or "").strip()
-                iqama = str(flds.get("id_number") or flds.get("iqama") or "").strip()
-                gender_raw = str(flds.get("gender") or "").strip().lower()
-                bday = _normalize_iso_date(flds.get("birthday"))
-                if email:
-                    vals["work_email"] = email
-                if mobile:
-                    vals["mobile_phone"] = mobile
-                if job_title:
-                    vals["job_title"] = job_title
-                if iqama:
-                    vals["identification_id"] = iqama
-                if j_id:
-                    vals["job_id"] = j_id
-                if d_id:
-                    vals["department_id"] = d_id
-                if bday:
-                    vals["birthday"] = bday
-                if gender_raw in ("male", "ذكر", "m"):
-                    vals["gender"] = "male"
-                elif gender_raw in ("female", "أنثى", "انثى", "f"):
-                    vals["gender"] = "female"
-
-                try:
-                    new_eid = int(gateway.create_employee(vals))
-                    employee_id_map[emp_name] = new_eid
-                    employee_id_map[emp_name.lower()] = new_eid
-                    if flds.get("name_en"):
-                        en_n = str(flds["name_en"]).strip()
-                        employee_id_map[en_n] = new_eid
-                        employee_id_map[en_n.lower()] = new_eid
-                    if iqama:
-                        employee_id_map[iqama] = new_eid
-                    item = {"domain": "employee", "model": "hr.employee", "id": new_eid, "name": emp_name, "job": job_title}
-                    created_items.append(item)
-                    bucket["items"].append(item)
-                    created_count += 1
-                    bucket["created"] += 1
-                except Exception as exc:
-                    logger.warning(f"Failed creating employee '{emp_name}': {exc}")
-                    failed_count += 1
-                    bucket["failed"] += 1
-            continue
-
-        # تنفيذ أوراق العقود والعمليات اللاحقة (3..13)
-        for entry in dom_rows:
-            flds = entry["fields"]
-            try:
-                item, m_trace, err = _execute_domain_record(
-                    dom, flds, repository, gateway, effective_company_id,
-                    employee_id_map, repo_emp_candidates, dept_candidates, job_candidates, leave_type_id,
-                    muwaffaq=muwaffaq,
-                )
-                if m_trace:
-                    muwaffaq_matches.append(m_trace)
-                if item:
-                    created_items.append(item)
-                    bucket["items"].append(item)
-                    created_count += 1
-                    bucket["created"] += 1
-                else:
-                    logger.debug(f"Domain record skipped/failed ({dom}): {err}")
-                    failed_count += 1
-                    bucket["failed"] += 1
-            except Exception as exc:
-                logger.warning(f"Failed executing domain '{dom}' record: {exc}")
-                failed_count += 1
-                bucket["failed"] += 1
-
-    if muwaffaq_matches and event_emitter and operation_id:
-        event_emitter.emit_event(
-            operation_id=operation_id,
-            agent="muwaffaq",
-            from_agent="katib",
-            to_agent="katib",
-            event_type="semantic_entity_linked",
-            action="muwaffaq_master_linking",
-            description_ar=f"طابق «موفق» دلالياً {len(muwaffaq_matches)} مرجعاً/موظفاً عبر أوراق الماستر للربط السليم في Odoo.",
-            metadata={"matches": muwaffaq_matches[:10]},
-        )
-
-    return {
-        "created_count": created_count,
-        "failed_count": failed_count,
-        "created_items": created_items,
-        "effective_company_id": effective_company_id,
-        "sheets_execution_summary": sheets_exec_summary,
-        "muwaffaq_matches": muwaffaq_matches,
-        "execution_order": execution_order,
+    """Replay only approved operations, with the same executor for modular and master files."""
+    _verify_excel_writes(accepted_rows, repository, target_company_id)
+    result: Dict[str, Any] = {
+        "created_count": 0, "failed_count": 0, "uncertain_count": 0,
+        "created_items": [], "failed_rows": [], "write_issues": [],
+        "sheets_execution_summary": {}, "reused_count": 0,
     }
+    produced = {}
+    for row in accepted_rows:
+        sheet = row["sheet_name"]
+        domain = row["domain"]
+        summaries = result["sheets_execution_summary"]
+        if sheet not in summaries:
+            summaries[sheet] = {"domain": domain, "created": 0, "failed": 0, "items": []}
+            if event_emitter and operation_id:
+                event_emitter.emit_event(operation_id=operation_id, agent="katib",
+                                         event_type="sheet_execution_started", action=f"execute_sheet_{domain}",
+                                         description_ar=f"كاتب ينفّذ الخطوات المعتمدة في ورقة «{sheet}».")
+        bucket = summaries[sheet]
+        if not row["approved_writes"]:
+            result["reused_count"] += 1
+            continue
+        for step in row["approved_writes"]:
+            model, key = step["model"], step["id"]
+            issue = {"row": row["excel_row_number"], "model": model}
+            try:
+                check_execution()
+                values = {
+                    field: produced[val["step"]] if field in _EXCEL_REFS and isinstance(val, dict) else val
+                    for field, val in step["values"].items()
+                }
+            except KeyError:
+                result["write_issues"].append({**issue, "status": "dependency_failed"})
+                result["failed_count"] += 1
+                bucket["failed"] += 1
+                break
+            except ExecutionStopped as exc:
+                result["stopped"] = exc
+                return result
+
+            try:
+                if model == "hr.employee":
+                    record_id = gateway.create_employee(values)
+                else:
+                    record_id = gateway.create_record(model, values)
+            except ExecutionStopped as exc:
+                result["stopped"] = exc
+                return result
+            except (Fault, EnvironmentGuardError) as exc:
+                result["write_issues"].append({**issue, "status": "rejected" if isinstance(exc, Fault) else "not_sent"})
+                result["failed_count"] += 1
+                bucket["failed"] += 1
+                result["failed_rows"].append(f"تعذّر إنشاء {_EXCEL_ENTITIES[model]} في الصف {row.get('excel_row_number')}.")
+                break
+            except Exception:
+                # An unexpected write error is not proof of rejection. Never replay it.
+                result["write_issues"].append({**issue, "status": "inconclusive"})
+                result["uncertain_count"] += 1
+                return result
+
+            if type(record_id) is not int or record_id < 1:
+                result["write_issues"].append({**issue, "status": "inconclusive"})
+                result["uncertain_count"] += 1
+                return result
+            expected = {"id": record_id, **values}
+            item = {"domain": domain, "model": model, "id": record_id, "name": step["name"]}
+            result["created_items"].append(item)
+            bucket["items"].append(item)
+            try:
+                evidence = verify_odoo_readback(
+                    lambda: gateway.read_record(model, record_id, list(expected)), expected,
+                )
+            except ExecutionStopped as exc:
+                result["stopped"] = exc
+                return result
+            item.update(evidence)
+            if evidence["readback_verified"] is None:
+                result["uncertain_count"] += 1
+                result["write_issues"].append({**issue, "status": "readback_unavailable"})
+                return result
+            if evidence["readback_verified"] is False:
+                result["failed_count"] += 1
+                bucket["failed"] += 1
+                result["write_issues"].append({**issue, "status": "readback_mismatch"})
+                break
+            produced[key] = record_id
+        else:
+            result["created_count"] += 1
+            bucket["created"] += 1
+    return result
 
 
+@execution_scope()
 def run_writer(
     input_xlsx_path,
     report_path,
@@ -1376,6 +1404,8 @@ def run_writer(
     os_user: Optional[str] = None,
     read_retries: int = DEFAULT_READ_RETRIES,
     sleep_fn: Callable[[float], None] = time.sleep,
+    *,
+    _claimed_report: Optional[Path] = None,
 ) -> Dict[str, Any]:
     if not isinstance(company_id, int) or isinstance(company_id, bool) or company_id <= 0:
         raise WriterAbort(
@@ -1406,7 +1436,7 @@ def run_writer(
     except (ValueError, OSError) as exc:
         raise WriterAbort(ABORT_REPORT_UNREADABLE, str(exc)) from exc
     try:
-        validate_approval_against_report(approval, report)
+        validate_approval_against_report(approval, report, require_report_hash=True)
     except ApprovalReportMismatchError as exc:
         raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, str(exc)) from exc
 
@@ -1425,6 +1455,10 @@ def run_writer(
         raise WriterAbort(ABORT_TOO_MANY_ROWS, f"{len(hashes)} approved rows exceed max_rows={max_rows}.")
 
     try:
+        from parser import check_xlsx_size
+
+        if input_path.is_file():
+            check_xlsx_size(input_path.stat().st_size)
         parsed = parse_fn(str(input_path))
     except Exception as exc:
         raise WriterAbort(
@@ -1432,19 +1466,43 @@ def run_writer(
             f"{type(exc).__name__}: {exc}",
         ) from exc
     report_header = report.get("header", {})
-    if parsed.get("source_hash") != report_header.get("source_hash") or parsed.get("run_id") != report_header.get("run_id"):
+    if (not input_path.is_file()
+            or hashlib.sha256(input_path.read_bytes()).hexdigest() != report_header.get("source_hash")
+            or parsed.get("source_hash") != report_header.get("source_hash")
+            or parsed.get("run_id") != report_header.get("run_id")):
         raise WriterAbort(ABORT_SOURCE_CHANGED, "re-parsed file does not match the dry-run report.")
+
+    from odoo_readonly_repository import approval_connection_identity
+    from odoo_config_manager import OdooExecutionScope, current_odoo_scope
+
+    identity = report_header.get("odoo_connection_identity")
+    scope = current_odoo_scope()
+    if (
+        not isinstance(identity, str) or not identity
+        or type(report_header.get("target_company_id")) is not int
+        or report_header["target_company_id"] != company_id
+        or approval_connection_identity(repository) != identity
+        or (scope is not None and (scope.identity != identity or scope.company_id != company_id))
+        or (getattr(repository, "company_id", company_id) != company_id)
+    ):
+        raise WriterAbort(ABORT_ENVIRONMENT_MISMATCH, "The dry-run report and repository must prove the same connection and company.")
+    if report_header.get("template_type") not in (None, "legacy_employee"):
+        raise WriterAbort(ABORT_APPROVAL_REPORT_MISMATCH, "This report requires the approved template import entry point.")
 
     repo_info = retry_call(repository.get_session_info, max_attempts=read_retries, sleep_fn=sleep_fn)
     gateway_info = gateway.get_session_info()
-    if repo_info.get("odoo_db") != gateway_info.get("odoo_db") or _norm_url(repo_info.get("odoo_url")) != _norm_url(
-        gateway_info.get("odoo_url")
+    gateway_target = OdooExecutionScope(getattr(repository, "_connection_id", "default"), {
+        "url": _norm_url(gateway_info.get("odoo_url")),
+        "db": gateway_info.get("odoo_db"),
+        "username": gateway_info.get("login"),
+    })
+    if (
+        gateway_target.identity != identity or type(repo_info.get("uid")) is not int
+        or repo_info["uid"] != gateway_info.get("uid") or repo_info["uid"] != report_header.get("uid")
+        or report_header.get("odoo_db") != repo_info.get("odoo_db")
+        or _norm_url(report_header.get("odoo_url")) != _norm_url(repo_info.get("odoo_url"))
     ):
-        raise WriterAbort(
-            ABORT_ENVIRONMENT_MISMATCH,
-            f"repository={repo_info.get('odoo_url')}|{repo_info.get('odoo_db')} "
-            f"gateway={gateway_info.get('odoo_url')}|{gateway_info.get('odoo_db')}",
-        )
+        raise WriterAbort(ABORT_ENVIRONMENT_MISMATCH, "The write gateway account differs from the approved preview.")
 
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1453,10 +1511,17 @@ def run_writer(
     except FileExistsError as exc:
         raise WriterAbort(ABORT_RESULTS_FILE_EXISTS, f"{exc.filename} already exists; refusing to re-run.") from exc
 
-    # تأسيس المتطلبات المسبقة (المنشأة، الأقسام، المسميات الوظيفية) قبل إنشاء الموظفين
-    company_id, pre_summary = _setup_onboarding_prerequisites(
-        input_path, repository, gateway, company_id
-    )
+    try:
+        if _claimed_report is None:
+            claim_report_execution(Path(report_path))
+        elif _claimed_report != Path(report_path).resolve().with_name(".approval-execution"):
+            raise WriterAbort(ABORT_APPROVAL_INVALID, "Report claim does not belong to this report.")
+    except ApprovalAlreadyConsumedError as exc:
+        raise WriterAbort(ABORT_APPROVAL_CONSUMED, str(exc)) from exc
+
+    # The legacy employee report does not approve rows in other workbook sheets.
+    pre_summary = {"company_id": company_id, "company_created": None,
+                   "departments_created": [], "jobs_created": []}
 
     parsed_rows = parsed["rows"]
     by_hash: Dict[str, List[Dict[str, Any]]] = {}
@@ -1505,6 +1570,15 @@ def run_writer(
         "not_approved_rows": sum(1 for r in parsed_rows if r["row_hash"] not in approved_set),
     }
 
+    from seraj_session_manager import current_session_owner
+
+    owner = current_session_owner()
+    if owner and scope is not None:
+        header.update(
+            session_owner=owner, session_target=scope.target_identity,
+            connection_id=scope.connection_id, company_id=scope.company_id,
+        )
+
     rows_out: List[Dict[str, Any]] = []
     try:
         log.append(header)
@@ -1549,9 +1623,7 @@ def run_writer(
             rows_out.append(record)
 
         # تأسيس المتطلبات اللاحقة (العقود والبدلات وسجلات الـ HR التخصصية) بعد إنشاء الموظفين
-        post_summary = _setup_onboarding_post_requisites(
-            input_path, repository, gateway, company_id, employee_id_map
-        )
+        post_summary = {}
 
         counts: Dict[str, int] = {}
         for record in rows_out:
@@ -1559,6 +1631,7 @@ def run_writer(
         footer = {
             "record_type": "footer",
             "status_counts": counts,
+            "execution_status": writer_execution_status(rows_out),
             "finished_at": _utc_now(),
             "onboarding_summary": {**pre_summary, **post_summary},
         }
@@ -1582,6 +1655,7 @@ def _safe_os_user() -> str:
         return "unknown"
 
 
+@execution_scope()
 def main(argv: Optional[List[str]] = None) -> int:
     parser_ = argparse.ArgumentParser(description="Create approved employees in a test Odoo database.")
     parser_.add_argument("--input", required=True)
@@ -1597,17 +1671,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser_.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS)
     args = parser_.parse_args(argv)
 
-    from odoo_readonly_repository import OdooReadonlyRepository
+    from odoo_config_manager import OdooExecutionScope, use_odoo_scope
+    from odoo_readonly_repository import CompanyScopedReadonlyRepository
     from odoo_write_gateway import OdooWriteGateway
 
     try:
-        gateway = OdooWriteGateway(
-            os.environ["ODOO_URL"], os.environ["ODOO_DB"], os.environ["ODOO_USERNAME"], os.environ["ODOO_API_KEY"]
-        )
-        result = run_writer(
-            args.input, args.report, args.approval, args.output_dir,
-            OdooReadonlyRepository(), gateway, company_id=args.company_id, max_rows=args.max_rows,
-        )
+        config = {"url": _norm_url(os.environ["ODOO_URL"]), "db": os.environ["ODOO_DB"],
+                  "username": os.environ["ODOO_USERNAME"], "api_key": os.environ["ODOO_API_KEY"]}
+        scope = OdooExecutionScope("default", config, args.company_id)
+        with use_odoo_scope(scope):
+            gateway = OdooWriteGateway(config["url"], config["db"], config["username"], config["api_key"])
+            repository = CompanyScopedReadonlyRepository(args.company_id, **config)
+            result = run_writer(
+                args.input, args.report, args.approval, args.output_dir,
+                repository, gateway, company_id=args.company_id, max_rows=args.max_rows,
+            )
     except KeyError as exc:
         print(f"ABORT: missing environment variable {exc}", file=sys.stderr)
         return 2
@@ -1617,7 +1695,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"Results: {result['results_path']}")
     print(f"Status counts: {result['footer']['status_counts']}")
-    return 0 if all(r["status"] == STATUS_CREATED for r in result["rows"]) else 1
+    return 0 if result["footer"]["execution_status"] == "completed" else 1
 
 
 if __name__ == "__main__":

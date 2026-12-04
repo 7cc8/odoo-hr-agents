@@ -76,4 +76,10 @@ def create_excel_appraisal(fields, employee, score, gateway):
         total_points_earned=score,
         notes=notes,
     )
-    return {"id": record_id, "model": APPRAISAL_REQUEST_MODEL, "name": name}
+    from odoo_write_gateway import verify_odoo_readback
+
+    expected = {"id": record_id, "employee_id": employee["id"], "start_date": f"{year:04d}-01-01",
+                "end_date": f"{year:04d}-12-31", "final_percentage": score}
+    return {"id": record_id, "model": APPRAISAL_REQUEST_MODEL, "name": name, **verify_odoo_readback(
+        lambda: gateway.read_appraisal_request(record_id, list(expected)), expected,
+    )}

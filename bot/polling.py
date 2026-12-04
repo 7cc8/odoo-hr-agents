@@ -55,6 +55,21 @@ from bot.callbacks import handle_callback_dispatch
 
 logger = logging.getLogger("telegram_bot")
 
+def _telegram_seraj_access(chat_id, user_id, service=None, **message):
+    from hashlib import sha256
+    from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+    from seraj_session_manager import SerajSessionManager, use_session_owner
+
+    owner = f"telegram:{user_id}"
+    scope = resolve_odoo_connection("default")
+    key = sha256(f"{owner}:{chat_id}:{scope.target_identity}".encode()).hexdigest()
+    session_id = f"telegram_{key}"
+    with use_session_owner(owner), use_odoo_scope(scope):
+        if service is None:
+            return SerajSessionManager.get_instance().find_session(session_id)
+        return service.chat_turn(chat_id=session_id, connection_id="default", **message)
+
+
 def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
     """Runs the Telegram Bot long-polling service with silent drop for unauthorized users (Section 5.2)."""
     bot = TelegramBotClient()
@@ -65,7 +80,7 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
     allowed = get_allowed_users()
     print("=" * 60)
     print("🤖 Odoo HR Interactive Telegram Bot (Phase 7 - Enhanced Seraj)")
-    print(f"Token: configured ({bot.token[:8]}...)")
+    print("Token: configured")
     print(f"Whitelisted Users/Chats: {list(allowed) if allowed else 'WARNING: NONE'}")
     print("Bot is listening for messages, commands, and Excel files ... (Press Ctrl+C to stop)")
     print("=" * 60)
@@ -84,12 +99,15 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                     user_id = sender.get("id")
                     user_name = sender.get("first_name", "") or sender.get("username", "مستخدم")
                     msg = cq.get("message", {})
-                    chat_id = msg.get("chat", {}).get("id")
+                    chat = msg.get("chat", {})
+                    chat_id = chat.get("id")
                     msg_id = msg.get("message_id")
                     cq_id = cq.get("id")
                     data = cq.get("data", "")
 
-                    if not is_user_authorized(user_id, chat_id):
+                    if (chat.get("type") != "private" or type(user_id) is not int
+                            or user_id <= 0 or user_id != chat_id
+                            or not is_user_authorized(user_id, chat_id)):
                         log_telegram_audit(user_id, chat_id, "silent_drop_unauthorized_callback")
                         continue
 
@@ -107,8 +125,10 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                     msg_id = m.get("message_id")
                     text = m.get("text", "")
 
-                    if not is_user_authorized(user_id, chat_id):
-                        log_telegram_audit(user_id, chat_id, "silent_drop_unauthorized_message", {"text": text})
+                    if (chat.get("type") != "private" or type(user_id) is not int
+                            or user_id <= 0 or user_id != chat_id
+                            or not is_user_authorized(user_id, chat_id)):
+                        log_telegram_audit(user_id, chat_id, "silent_drop_unauthorized_message")
                         continue
 
                     # 0. Check for Excel Document Upload (.xlsx)
@@ -225,8 +245,11 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                             execute_disciplinary_action_via_service(bot, chat_id, pending_disc["token"], msg_id)
                             continue
 
-                        pending_att = PENDING_ATTENDANCE_CONFIRMATIONS.pop(str(chat_id), None)
+                        pending_att = PENDING_ATTENDANCE_CONFIRMATIONS.get(str(chat_id))
                         if pending_att:
+                            if pending_att.get("action") in ("check_in", "check_out") and pending_att.get("user_id") != str(user_id):
+                                continue
+                            PENDING_ATTENDANCE_CONFIRMATIONS.pop(str(chat_id), None)
                             execute_attendance_action_via_service(bot, chat_id, pending_att, msg_id)
                             continue
 
@@ -235,8 +258,11 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                             execute_leave_via_service(bot, chat_id, pending_leave["token"], msg_id)
                             continue
 
-                        pending = PENDING_CONFIRMATIONS.pop(str(chat_id), None)
+                        pending = PENDING_CONFIRMATIONS.get(str(chat_id))
                         if pending:
+                            if pending.get("user_id") != str(user_id):
+                                continue
+                            PENDING_CONFIRMATIONS.pop(str(chat_id), None)
                             execute_via_backend_api(
                                 bot,
                                 chat_id,
@@ -244,20 +270,21 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                                 pending["user_name"],
                                 pending["run_id"],
                                 msg_id,
+                                preview_hash=pending["preview_hash"],
+                                company_id=pending["company_id"],
                             )
                             continue
 
                         # Check if Seraj has an approved pending action (e.g. deletion plan or write action)
                         try:
-                            from seraj_session_manager import SerajSessionManager
-                            active_seraj_session = SerajSessionManager.get_instance().get_session(chat_id)
-                            if active_seraj_session.pending_action:
+                            active_seraj_session = _telegram_seraj_access(chat_id, user_id)
+                            if active_seraj_session and active_seraj_session.pending_action:
                                 from seraj_llm_service import SerajLLMService
                                 seraj_llm = SerajLLMService()
                                 if seraj_llm.is_configured():
-                                    ai_answer = seraj_llm.chat_turn(
+                                    ai_answer = _telegram_seraj_access(
+                                        chat_id, user_id, seraj_llm,
                                         user_query=text,
-                                        chat_id=str(chat_id),
                                         user_name=user_name,
                                     )
                                     if ai_answer:
@@ -292,15 +319,14 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
 
                         # Handle Seraj pending action cancellation
                         try:
-                            from seraj_session_manager import SerajSessionManager
-                            s_sess = SerajSessionManager.get_instance().get_session(chat_id)
-                            if s_sess.pending_action:
+                            s_sess = _telegram_seraj_access(chat_id, user_id)
+                            if s_sess and s_sess.pending_action:
                                 from seraj_llm_service import SerajLLMService
                                 seraj_llm = SerajLLMService()
                                 if seraj_llm.is_configured() and clean_text in ("الغاء", "إلغاء", "تراجع", "cancel"):
-                                    ai_answer = seraj_llm.chat_turn(
+                                    ai_answer = _telegram_seraj_access(
+                                        chat_id, user_id, seraj_llm,
                                         user_query=text,
-                                        chat_id=str(chat_id),
                                         user_name=user_name,
                                     )
                                     if ai_answer:
@@ -560,15 +586,14 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
 
                     # 2.9 Check if user is responding to a pending Seraj clarification (e.g. «الشركة الثانية»)
                     try:
-                        from seraj_session_manager import SerajSessionManager
-                        active_seraj_session = SerajSessionManager.get_instance().get_session(chat_id)
-                        if active_seraj_session.pending_clarification:
+                        active_seraj_session = _telegram_seraj_access(chat_id, user_id)
+                        if active_seraj_session and active_seraj_session.pending_clarification:
                             from seraj_llm_service import SerajLLMService
                             seraj_llm = SerajLLMService()
                             if seraj_llm.is_configured():
-                                ai_answer = seraj_llm.chat_turn(
+                                ai_answer = _telegram_seraj_access(
+                                    chat_id, user_id, seraj_llm,
                                     user_query=text,
-                                    chat_id=str(chat_id),
                                     user_name=user_name,
                                 )
                                 if ai_answer:
@@ -649,9 +674,9 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                         from seraj_llm_service import SerajLLMService
                         seraj_llm = SerajLLMService()
                         if seraj_llm.is_configured():
-                            ai_answer = seraj_llm.chat_turn(
+                            ai_answer = _telegram_seraj_access(
+                                chat_id, user_id, seraj_llm,
                                 user_query=text,
-                                chat_id=str(chat_id),
                                 user_name=user_name,
                             )
                             if ai_answer:
@@ -664,53 +689,10 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                     except Exception as e_llm:
                         logger.warning(f"Seraj LLM response generation failed: {e_llm}")
 
-                    # 5.3 Fallback for explicit domain menu requests with buttons
+                    # Keep navigation available when the conversational provider cannot answer.
                     if any(w in clean_text for w in ("أزرار", "ازرار", "قائمة", "menu", "buttons")):
-                        if decision.domain == "leaves":
-                            show_leaves_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "attendance":
-                            show_attendance_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "contracts":
-                            show_contract_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "payroll":
-                            show_payroll_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "disciplinary":
-                            show_disciplinary_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "eos":
-                            show_eos_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "loans":
-                            show_loan_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "gr":
-                            show_gr_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "appraisal":
-                            show_appraisal_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "recruitment":
-                            show_recruitment_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "analytics":
-                            show_analytics_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "audit":
-                            send_sijil_audit_pdf(bot, chat_id, msg_id)
-                            continue
-                        elif decision.domain == "letters":
-                            show_letter_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "expenses":
-                            show_expense_menu(bot, chat_id)
-                            continue
-                        elif decision.domain == "expiries":
-                            show_expiry_menu_card(bot, chat_id)
-                            continue
+                        show_main_menu(bot, chat_id, user_name, message_id=None)
+                        continue
 
                     bot.send_message(
                         chat_id,

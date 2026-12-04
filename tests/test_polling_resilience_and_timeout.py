@@ -16,7 +16,9 @@ class TestPollingResilienceAndTimeout(unittest.TestCase):
 
     def test_operation_does_not_terminate_on_idle_events_after_30s(self):
         # 1. Start a long-running or delayed operation
-        op_id = self.events_service.start_operation(
+        from tests.conftest import start_owned_audit_fixture
+
+        op_id = start_owned_audit_fixture(self.events_service, self.client,
             user_query="استعلام مطول مع انتظار استجابة خارجية",
             operation_type="query",
             requester="اختبار الصمود",

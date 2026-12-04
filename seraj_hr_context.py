@@ -26,9 +26,14 @@ def policy_recall_request(text):
 def _policy_prefix(connection_id, company_id):
     if company_id is None:
         raise ValueError("حدد المنشأة أولًا لحفظ سياستها أو استرجاعها.")
-    from odoo_config_manager import get_active_odoo_config
+    from odoo_config_manager import resolve_odoo_connection
 
-    config = get_active_odoo_config()
+    resolved = resolve_odoo_connection(connection_id)
+    from seraj_session_manager import current_session_owner
+
+    if (resolved.company_id is not None or current_session_owner()) and company_id != resolved.company_id:
+        raise ValueError("المنشأة المطلوبة لا تطابق نطاق العملية.")
+    config = resolved.config
     scope = f"{config['url']}:{config['db']}:{connection_id or 'default'}:{company_id}"
     return f"company-policy:{hashlib.sha256(scope.encode()).hexdigest()[:20]}:"
 
@@ -39,7 +44,10 @@ def save_company_policy_fact(fact_text, category="company_policy", *, connection
         raise ValueError("اكتب نص السياسة في حدود 3,000 حرف.")
     prefix = _policy_prefix(connection_id, company_id)
     fact_id = "fact_" + hashlib.sha256((prefix + text).encode()).hexdigest()[:24]
-    manager = MemoryManager.get_instance()
+    from seraj_session_manager import use_session_owner
+
+    with use_session_owner(None):
+        manager = MemoryManager.get_instance()
     return manager.save_long_term_fact(
         text, key=prefix + text[:80], category=category, importance=5,
         fact_id=fact_id, require_sqlite=True,
@@ -50,7 +58,10 @@ def recall_company_policies(query="", *, connection_id="default", company_id=Non
     if company_id is None:
         return []
     prefix = _policy_prefix(connection_id, company_id)
-    manager = MemoryManager.get_instance()
+    from seraj_session_manager import use_session_owner
+
+    with use_session_owner(None):
+        manager = MemoryManager.get_instance()
     with manager._get_db_connection() as conn:
         rows = conn.execute(
             "SELECT id, key, category, content FROM facts WHERE substr(key, 1, ?) = ? "
@@ -61,15 +72,81 @@ def recall_company_policies(query="", *, connection_id="default", company_id=Non
 
 
 def company_fact_context(connection_id, company_id):
-    global_facts = [row for row in MemoryManager.get_instance().get_long_term_facts()
-                    if not str(row.get("key", "")).startswith("company-policy:")]
+    from seraj_session_manager import current_session_owner
+
+    private_facts = MemoryManager.get_instance().get_long_term_facts() if current_session_owner() else []
     company_facts = recall_company_policies(connection_id=connection_id, company_id=company_id)
-    return "\n".join(f"• {fact['content']}" for fact in company_facts + global_facts if fact.get("content"))
+    return "\n".join(f"• {fact['content']}" for fact in company_facts + private_facts if fact.get("content"))
 
 
 def expects_arabic(text):
     return bool(_ARABIC.search(text)) or not bool(re.search(r"[A-Za-z]", text))
 
+
+def guard_user_answer(content, query, result=None, error=None, rewrite=None):
+    """Apply the existing public chat rules to model output, before publication."""
+    if error and any(phrase in content for phrase in (
+        "لم يتم العثور على أي موظف", "لم نجد أي موظف", "لا يوجد موظف",
+    )):
+        if error.startswith("رفض أمني"):
+            return "تعذر إتمام الاستعلام بسبب صلاحية الوصول إلى البيانات المطلوبة."
+        return "تعذر إتمام الاستعلام بسبب خطأ في الاتصال بـ Odoo."
+
+    def needs_rewrite(text):
+        return wrong_reply_language(text) or (result is not None and re.search(r"\b(?:JSON|API)\b", text, re.I))
+
+    if expects_arabic(query) and needs_rewrite(content):
+        if isinstance(result, dict) and isinstance(result.get("records"), list):
+            records = result["records"]
+            names = [str(row["name"]).replace("\n", " ") for row in records if isinstance(row, dict) and row.get("name")]
+            if names:
+                return "الأسماء الواردة في نتيجة الاستعلام:\n" + "\n".join(f"- {name}" for name in names)
+            if not records:
+                return "لم يعثر الاستعلام على سجلات تطابق الطلب."
+        if rewrite is not None and result is not None and not error:
+            corrected = rewrite()
+            if isinstance(corrected, str) and corrected.strip() and not needs_rewrite(corrected):
+                return corrected
+        return "تعذّرت صياغة إجابة موثوقة بالعربية لهذا الطلب."
+    return None
+
+
+
+def assess_required_evidence(required, verified, outcomes):
+    """Map the current turn's required and verified deliverables onto operation statuses."""
+    missing = [key for key in required if key not in verified]
+    if not missing:
+        return "completed", "complete", missing
+    if any(key in verified for key in required):
+        return "inconclusive", "partially_complete", missing
+    if all(outcomes.get(key) == "permission_denied" for key in missing):
+        return "failed", "denied", missing
+    return "failed", "failed", missing
+
+
+def render_count_evidence(metrics, values, outcomes, arabic):
+    """Render only counts attested by the current scoped tool execution."""
+    if arabic:
+        heading = ("| المؤشر | النتيجة |", "| --- | --- |")
+        failed, denied = "تعذّر التحقق", "رفضت صلاحية القراءة"
+        partial = "النتيجة غير مكتملة. تعذّر التحقق من بعض الأعداد."
+        unavailable = "تعذّر التحقق من الأعداد المطلوبة."
+    else:
+        heading = ("| Metric | Result |", "| --- | --- |")
+        failed, denied = "Could not verify", "Read access denied"
+        partial = "The result is incomplete. Some counts could not be verified."
+        unavailable = "The requested counts could not be verified."
+    lines = list(heading)
+    for metric in metrics:
+        name = metric.arabic_label if arabic else metric.english_label
+        value = values.get(metric.key)
+        shown = str(value) if value is not None else denied if outcomes.get(metric.key) == "permission_denied" else failed
+        lines.append(f"| {name} | {shown} |")
+    if values:
+        lines.extend(("", "المصدر: Odoo عبر فاحص." if arabic else "Source: Odoo via Fahas."))
+    if len(values) != len(metrics):
+        lines.extend(("", partial if values else unavailable))
+    return "\n".join(lines)
 
 def wrong_reply_language(text):
     prose = re.sub(r"```[\s\S]*?```|`[^`]*`|https?://\S+", "", text)

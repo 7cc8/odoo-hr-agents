@@ -15,6 +15,7 @@ Excel Workflow Router - راوتر معالجة وفحص واعتماد وتول
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -25,9 +26,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from starlette.datastructures import UploadFile as MultipartUploadFile
 
 import approval_schema
 import dry_run_report
@@ -35,6 +37,7 @@ import make_approval
 import parser
 import telegram_notifier
 import writer
+from execution_control import ExecutionStopped
 from api.common import (
     OUTPUT_ROOT,
     TEMPLATE_DIR,
@@ -46,6 +49,11 @@ from api.common import (
     _safe_artifact_path,
     _safe_operation_id,
     audit_log_access,
+    browser_session_owner,
+    check_excel_upload_size,
+    read_excel_upload,
+    require_operation_owner,
+    verified_odoo_scope,
     verify_api_auth,
     verify_write_auth,
 )
@@ -72,6 +80,7 @@ class ApprovalRequest(BaseModel):
     input_path: Optional[str] = None
     approved_by: str
     rows: List[int]
+    preview_hash: Optional[str] = None
     out_path: Optional[str] = None
 
 
@@ -86,6 +95,7 @@ class WriteRequest(BaseModel):
 
 class QuickApproveAndExecuteRequest(BaseModel):
     run_id: str
+    preview_hash: Optional[str] = None
     approved_by: str = "Telegram HR User"
     company_id: Optional[int] = None
     max_rows: int = 10
@@ -108,10 +118,27 @@ class ConditionalExecutionApprovalRequest(BaseModel):
 
 # ==================== RUNS & HISTORY ====================
 
+def _require_dry_run_owner(request, report):
+    header = report.get("header") if isinstance(report, dict) else None
+    if not isinstance(header, dict):
+        raise HTTPException(404, "تقرير الفحص غير متاح.")
+    operation_id = header.get("upload_operation_id")
+    if operation_id:
+        from agent_events_service import get_events_service
+
+        operation = get_events_service().get_operation(operation_id)
+        if not operation or operation.get("operation_type") != "file_upload":
+            raise HTTPException(404, "تقرير الفحص غير متاح.")
+    else:
+        operation = header
+    require_operation_owner(request, operation)
+
+
 @router.get("/runs")
 @router.get("/api/runs")
 def list_recent_runs(request: Request) -> List[Dict[str, Any]]:
     """List recent dry-run inspection runs."""
+    verify_api_auth(request)
     audit_log_access("/runs", request)
     output_root = OUTPUT_ROOT
     if not output_root.exists():
@@ -125,6 +152,7 @@ def list_recent_runs(request: Request) -> List[Dict[str, Any]]:
         if report_file.exists():
             try:
                 data = json.loads(report_file.read_text(encoding="utf-8"))
+                _require_dry_run_owner(request, data)
                 runs.append({
                     "folder": folder.name,
                     "type": "dry_run",
@@ -138,25 +166,42 @@ def list_recent_runs(request: Request) -> List[Dict[str, Any]]:
     return runs[:10]
 
 
+def _preview_run_dir(root: Path, identifier: str) -> Optional[Path]:
+    """Resolve an exact preview folder or a run ID with a single matching preview."""
+    identifier = _safe_operation_id(identifier)
+    direct = root / identifier
+    if (direct / "dry_run_report.json").is_file():
+        return direct
+    matches = [p for p in root.glob(f"{identifier}_*") if (p / "dry_run_report.json").is_file()]
+    if len(matches) > 1:
+        raise HTTPException(409, "يوجد أكثر من تقرير لهذا الفحص. اختر المعاينة المحددة.")
+    return matches[0] if matches else None
+
+
+def _require_excel_preview(report, preview_hash):
+    try:
+        approval_schema.verify_excel_preview(report, preview_hash)
+    except approval_schema.ApprovalReportMismatchError as exc:
+        raise HTTPException(409, detail=str(exc)) from exc
+
+
 @router.get("/api/runs/{run_id}")
 @router.get("/api/dry-run/{run_id}")
 @router.get("/dry-run/{run_id}")
 def get_run_details(run_id: str, request: Request) -> Dict[str, Any]:
     """Retrieve full details of a specific dry-run report."""
+    verify_api_auth(request)
     audit_log_access(f"/dry-run/{run_id}", request)
-    output_root = Path("output")
-    matching = list(output_root.glob(f"{run_id}_*"))
-    if not matching and (output_root / run_id).is_dir():
-        matching = [output_root / run_id]
-    if not matching:
+    run_dir = _preview_run_dir(Path("output"), run_id)
+    if run_dir is None:
         raise HTTPException(status_code=404, detail=f"الفحص غير موجود: {run_id}")
 
-    run_dir = matching[0]
     report_file = run_dir / "dry_run_report.json"
     if not report_file.exists():
         raise HTTPException(status_code=404, detail="ملف التقرير غير موجود.")
 
     data = json.loads(report_file.read_text(encoding="utf-8"))
+    _require_dry_run_owner(request, data)
     summary = data.get("summary", {})
     counts = summary.get("status_counts", {})
     rows = data.get("rows", [])
@@ -167,6 +212,7 @@ def get_run_details(run_id: str, request: Request) -> Dict[str, Any]:
         "folder": str(run_dir),
         "report_path": str(report_file),
         "source_hash": data.get("header", {}).get("source_hash", ""),
+        "preview_hash": data.get("preview_hash"),
         "summary": summary,
         "status_counts": counts,
         "accepted_count": counts.get("accepted", len(accepted_rows)),
@@ -182,14 +228,8 @@ def get_run_details(run_id: str, request: Request) -> Dict[str, Any]:
 @router.post("/api/upload")
 async def upload_file_endpoint(request: Request, file: UploadFile = File(...)) -> Dict[str, Any]:
     """Saves uploaded Excel file in temporary staging directory with size check."""
-    content = await file.read()
+    content = await read_excel_upload(file)
     size = len(content)
-
-    if size > parser.MAX_FILE_SIZE_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"حجم الملف ({size} بايت) يتجاوز الحد الأقصى المسموح به ({parser.MAX_FILE_SIZE_BYTES} بايت / 2 ميغابايت).",
-        )
 
     fn = file.filename or "upload.xlsx"
     is_zip = content[:4] == b"PK\x03\x04"
@@ -513,94 +553,58 @@ def _build_offline_dry_run_report(saved_path: Path) -> Dict[str, Any]:
 @router.post("/api/dry-run")
 async def run_dry_run_endpoint(
     request: Request,
+    response: Response,
     file: Optional[UploadFile] = File(None),
 ) -> Dict[str, Any]:
     """Generates complete dry-run inspection report without touching Odoo."""
+    owner = None
+    if any(request.headers.get(header) for header in ("X-API-Key", "Authorization", "X-Auth-Token")):
+        owner = browser_session_owner(request, response)
     saved_path: Optional[Path] = None
-
-    # A. Direct multipart file
-    if file is not None:
+    content_type = request.headers.get("content-type", "")
+    upload: MultipartUploadFile | None = file
+    if upload is None and "application/json" in content_type:
         try:
-            content = await file.read()
-            if len(content) > 2 * 1024 * 1024:
-                raise HTTPException(
-                    status_code=413,
-                    detail="حجم الملف يتجاوز الحد الأقصى المسموح به (2 ميغابايت).",
-                )
-            fn = file.filename or "upload.xlsx"
-            is_zip = content[:4] == b"PK\x03\x04"
-            if fn.lower().endswith(".xlsx") or is_zip:
-                safe_filename = f"{int(datetime.now().timestamp())}_{fn if fn.lower().endswith('.xlsx') else fn + '.xlsx'}"
-                saved_path = UPLOAD_DIR / safe_filename
-                with open(saved_path, "wb") as buffer:
-                    buffer.write(content)
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+            body = await request.json()
+        except ValueError:
+            body = {}
+        if isinstance(body, dict) and isinstance(body.get("file_path"), str):
+            saved_path = Path(body["file_path"])
+    elif upload is None and ("multipart/form-data" in content_type or
+                             "application/x-www-form-urlencoded" in content_type):
+        form = await request.form()
+        for key, value in form.multi_items():
+            if isinstance(value, MultipartUploadFile):
+                upload = value
+                break
+            if key == "file_path" and isinstance(value, str) and value and Path(value).is_file():
+                saved_path = Path(value)
+                break
+    elif upload is None:
+        raw = bytearray()
+        async for chunk in request.stream():
+            check_excel_upload_size(len(raw) + len(chunk))
+            raw.extend(chunk)
+        if raw.startswith(b"PK\x03\x04"):
+            saved_path = UPLOAD_DIR / f"{int(datetime.now().timestamp())}_n8n_upload.xlsx"
+            saved_path.write_bytes(raw)
 
-    # B. JSON Body or form data with file_path
-    if saved_path is None:
-        try:
-            ct = request.headers.get("content-type", "")
-            if "application/json" in ct:
-                body = await request.json()
-                if body.get("file_path"):
-                    cand = Path(body["file_path"])
-                    if cand.exists():
-                        saved_path = cand
-            else:
-                form = await request.form()
-                for key, val in form.items():
-                    if isinstance(val, UploadFile):
-                        content = await val.read()
-                        if len(content) > 2 * 1024 * 1024:
-                            raise HTTPException(
-                                status_code=413,
-                                detail="حجم الملف يتجاوز الحد الأقصى المسموح به (2 ميغابايت).",
-                            )
-                        fn = val.filename or "upload.xlsx"
-                        is_zip = content[:4] == b"PK\x03\x04"
-                        if fn.lower().endswith(".xlsx") or is_zip:
-                            safe_filename = f"{int(datetime.now().timestamp())}_{fn if fn.lower().endswith('.xlsx') else fn + '.xlsx'}"
-                            saved_path = UPLOAD_DIR / safe_filename
-                            with open(saved_path, "wb") as buffer:
-                                buffer.write(content)
-                            break
-                    elif key == "file_path" and val:
-                        cand = Path(str(val))
-                        if cand.exists():
-                            saved_path = cand
-                            break
-        except HTTPException:
-            raise
-        except Exception:
-            pass
+    if upload is not None:
+        content = await read_excel_upload(upload)
+        filename = Path(upload.filename or "upload.xlsx").name
+        if filename.lower().endswith(".xlsx") or content.startswith(b"PK\x03\x04"):
+            if not filename.lower().endswith(".xlsx"):
+                filename += ".xlsx"
+            saved_path = UPLOAD_DIR / f"{int(datetime.now().timestamp())}_{filename}"
+            saved_path.write_bytes(content)
 
-    # C. Raw body binary stream
-    if saved_path is None:
-        try:
-            raw_body = await request.body()
-            if raw_body and len(raw_body) > 4 and raw_body[:4] == b"PK\x03\x04":
-                if len(raw_body) > 2 * 1024 * 1024:
-                    raise HTTPException(
-                        status_code=413,
-                        detail="حجم الملف يتجاوز الحد الأقصى المسموح به (2 ميغابايت).",
-                    )
-                safe_filename = f"{int(datetime.now().timestamp())}_n8n_upload.xlsx"
-                saved_path = UPLOAD_DIR / safe_filename
-                with open(saved_path, "wb") as buffer:
-                    buffer.write(raw_body)
-        except HTTPException:
-            raise
-        except Exception:
-            pass
-
-    if saved_path is None or not saved_path.exists():
+    if saved_path is None or not saved_path.is_file():
         raise HTTPException(
             status_code=400,
             detail="لم يتم استلام أي ملف إكسل (Excel). تأكد من إرفاق الملف بصيغة .xlsx.",
         )
+
+    check_excel_upload_size(saved_path.stat().st_size)
 
     try:
         report_dict = dry_run_report.build_full_report(saved_path)
@@ -610,11 +614,20 @@ async def run_dry_run_endpoint(
     report_dict.setdefault("header", {})["source_file_name"] = saved_path.name
     report_dict["source_file_name"] = saved_path.name
 
+    if owner:
+        from api.common import verified_odoo_scope
+
+        report_scope = verified_odoo_scope("default", report_dict["header"].get("target_company_id"))
+        report_dict["header"].update(
+            session_owner=owner, session_target=report_scope.target_identity,
+            connection_id=report_scope.connection_id, company_id=report_scope.company_id,
+        )
+
     run_id = report_dict["header"]["run_id"]
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    folder_name = f"{run_id}_{timestamp}"
+    folder_name = f"{run_id}_{timestamp}_{uuid.uuid4().hex[:8]}"
     run_output_dir = Path("output") / folder_name
-    run_output_dir.mkdir(parents=True, exist_ok=True)
+    run_output_dir.mkdir(parents=True)
 
     dry_run_report.write_report_files(report_dict, run_output_dir)
 
@@ -757,10 +770,9 @@ def create_approval_endpoint(req: ApprovalRequest, request: Request) -> Dict[str
         if not report_path.exists():
             report_path = None
     elif req.run_id:
-        _safe_operation_id(req.run_id)
-        matching = list(Path("output").glob(f"{req.run_id}_*/dry_run_report.json"))
-        if matching:
-            report_path = matching[0]
+        run_dir = _preview_run_dir(Path("output"), req.run_id)
+        if run_dir is not None:
+            report_path = run_dir / "dry_run_report.json"
 
     if not report_path or not report_path.exists():
         raise HTTPException(status_code=404, detail="ملف التقرير غير موجود.")
@@ -770,6 +782,7 @@ def create_approval_endpoint(req: ApprovalRequest, request: Request) -> Dict[str
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"تعذر قراءة التقرير: {exc}")
 
+    _require_excel_preview(report_data, req.preview_hash)
     rows = report_data.get("rows", [])
     by_number = {r["excel_row_number"]: r for r in rows}
 
@@ -791,6 +804,7 @@ def create_approval_endpoint(req: ApprovalRequest, request: Request) -> Dict[str
     approval = {
         "run_id": report_data["header"]["run_id"],
         "source_hash": report_data["header"]["source_hash"],
+        "report_hash": approval_schema.approval_report_hash(report_data),
         "source_file_name": input_file_name,
         "approved_by": approved_by,
         **approval_schema.new_approval_timestamps(),
@@ -812,8 +826,9 @@ def create_approval_endpoint(req: ApprovalRequest, request: Request) -> Dict[str
 
 @router.post("/api/approve-conditional")
 async def approve_conditional_execution_endpoint(request: Request) -> Dict[str, Any]:
-    """Receives user decision for conditional execution after dry-run with rejections."""
+    """Records an explicit conditional user decision for an owned, active operation."""
     verify_api_auth(request)
+    owner = browser_session_owner(request)
     content_type = request.headers.get("content-type", "")
     if "application/json" in content_type:
         body = await request.json()
@@ -823,8 +838,11 @@ async def approve_conditional_execution_endpoint(request: Request) -> Dict[str, 
 
     operation_id = body.get("operation_id")
     user_choice = body.get("user_choice") or body.get("choice")
-    chat_id = body.get("chat_id")
-    approved_by = body.get("approved_by", "Dashboard User")
+    raw_chat_id = body.get("chat_id")
+    chat_id = str(raw_chat_id).strip() if raw_chat_id is not None else None
+    raw_conn = body.get("connection_id")
+    raw_comp = body.get("company_id")
+    approved_by = str(body.get("approved_by") or "Dashboard User").strip() or "Dashboard User"
 
     if not operation_id:
         raise HTTPException(status_code=400, detail="معرف العملية (operation_id) مطلوب.")
@@ -837,20 +855,66 @@ async def approve_conditional_execution_endpoint(request: Request) -> Dict[str, 
             detail=f"الخيار «{user_choice}» غير صالح. الخيارات المتاحة: execute, fix, cancel",
         )
 
-    # سجل القرار في أحداث العملية
+    from agent_events_service import AuditLogPersistenceError, get_events_service
+    from seraj_session_manager import SerajSessionManager, use_session_owner
+
+    events_service = get_events_service()
+    op = events_service.get_operation(operation_id)
+    if not op:
+        raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+
+    # Fail closed on missing owner/target (including legacy unowned records) and scope mismatches.
+    require_operation_owner(request, op)
+
+    if raw_conn is not None or raw_comp is not None:
+        check_conn = raw_conn if raw_conn is not None else op.get("connection_id")
+        check_comp = raw_comp if raw_comp is not None else op.get("company_id")
+        if check_comp is not None:
+            try:
+                check_comp = int(check_comp)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="معرّف المنشأة غير صالح.") from exc
+        req_scope = verified_odoo_scope(check_conn, check_comp)
+        if req_scope.target_identity != op.get("session_target"):
+            raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+
+    op_chat_id = op.get("chat_id")
+    if op_chat_id:
+        if chat_id is not None and chat_id != op_chat_id:
+            raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+        if chat_id is None and op_chat_id not in ("", "default"):
+            raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+        with use_session_owner(owner):
+            bound_session = SerajSessionManager.get_instance().find_session(op_chat_id, check_target=False)
+            if bound_session is not None:
+                if bound_session.owner != owner or bound_session.target_identity != op.get("session_target"):
+                    raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+
     try:
-        from agent_events_service import get_events_service
-        events_service = get_events_service()
-        events_service.emit_agent_event(
+        accepted, reason, updated_op = events_service.record_user_decision(
             operation_id=operation_id,
-            agent="Seraj (سراج)",
-            action=f"user_decision_{user_choice}",
-            status="completed",
-            reasoning=f"المستخدم اختار: {user_choice} (بواسطة {approved_by})",
-            metadata={"user_choice": user_choice, "approved_by": approved_by, "chat_id": chat_id},
+            user_choice=user_choice,
+            approved_by=approved_by,
+            chat_id=op_chat_id or chat_id,
         )
-    except Exception:
-        pass
+    except AuditLogPersistenceError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="تعذّر حفظ قرار المستخدم في سجل التدقيق الدائم.",
+        ) from exc
+
+    if reason == "not_found":
+        raise HTTPException(status_code=404, detail="العملية غير متاحة.")
+    if reason == "historical_operation":
+        raise HTTPException(
+            status_code=409,
+            detail="العملية تاريخية ولا تملك حالة تشغيلية محلية نشطة. أعد المعاينة أولًا قبل متابعة القرار.",
+        )
+    if not accepted or not updated_op:
+        raise HTTPException(
+            status_code=409,
+            detail="تعذّر تسجيل القرار لأن حالة العملية الحالية لا تسمح بذلك.",
+        )
 
     audit_log_access("/api/approve-conditional", request, {
         "operation_id": operation_id,
@@ -858,16 +922,61 @@ async def approve_conditional_execution_endpoint(request: Request) -> Dict[str, 
         "approved_by": approved_by,
     })
 
+    op_status = updated_op.get("status", op.get("status"))
+    audit_persisted = bool(updated_op.get("audit_persisted", True))
+    if user_choice == "cancel":
+        if op_status == "inconclusive":
+            msg_ar = "توقف إرسال طلبات جديدة بعد إرسال طلب كتابة؛ النتيجة غير محسومة."
+            next_step = "تحقق من حالة السجل في Odoo وسجل التدقيق قبل أي إعادة إرسال."
+        elif op_status == "failed":
+            msg_ar = "توقف التنفيذ بسبب انتهاء المهلة."
+            next_step = "راجع سجل العملية قبل أي محاولة جديدة."
+        else:
+            msg_ar = "تم إلغاء العملية."
+            next_step = "تم إلغاء العملية؛ أنشئ معاينة جديدة إذا رغبت في إعادة المحاولة."
+        if not audit_persisted:
+            msg_ar = f"{msg_ar} تعذّر حفظ حدث الإيقاف في سجل التدقيق الدائم."
+    else:
+        next_step = "لم يبدأ التنفيذ بعد؛ يرجى متابعة الاعتماد الصريح."
+        msg_ar = f"تم تسجيل اختيارك ({user_choice}) دون تنفيذ كتابة."
+
     return {
         "status": "success",
         "operation_id": operation_id,
+        "operation_status": op_status,
         "user_choice": user_choice,
         "approved_by": approved_by,
-        "message": f"تم تسجيل قرارك بنجاح ({user_choice}).",
+        "persisted": audit_persisted,
+        "audit_persisted": audit_persisted,
+        "message": msg_ar,
+        "message_ar": msg_ar,
+        "next_step": next_step,
     }
 
 
 # ==================== WRITE & EXECUTION ====================
+
+def _excel_execution_status(result):
+    return writer.writer_execution_status(result.get("rows", []))
+
+
+def _approved_excel_target(report, input_path, requested_company):
+    from odoo_config_manager import resolve_odoo_connection
+
+    header = report.get("header", {})
+    company_id = header.get("target_company_id")
+    scope = resolve_odoo_connection("default")
+    if (type(company_id) is not int or company_id < 1 or requested_company not in (None, company_id)
+            or not header.get("odoo_connection_identity")
+            or scope.identity != header["odoo_connection_identity"]):
+        raise HTTPException(409, "تعذّر إثبات اتصال ومنشأة المعاينة أو تغيّرا. أعد فحص الملف.")
+    if not header.get("source_hash") or hashlib.sha256(Path(input_path).read_bytes()).hexdigest() != header["source_hash"]:
+        raise HTTPException(409, "يتعيّن تنفيذ ملف المصدر نفسه الذي خضع للمعاينة.")
+    verified = verified_odoo_scope(scope.connection_id, company_id)
+    if verified.identity != scope.identity:
+        raise HTTPException(409, "تغيّر اتصال Odoo أثناء التحقق من المعاينة.")
+    return verified
+
 
 @router.post("/write")
 @router.post("/api/write")
@@ -881,10 +990,8 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
     input_path = _safe_artifact_path(req.input_path, "input_path") if req.input_path else None
 
     if req.run_id and (not report_path or not approval_path or not input_path):
-        _safe_operation_id(req.run_id)
-        matches = list(Path("output").glob(f"{req.run_id}_*"))
-        if matches:
-            run_dir = matches[0]
+        run_dir = _preview_run_dir(Path("output"), req.run_id)
+        if run_dir is not None:
             if not report_path:
                 report_path = run_dir / "dry_run_report.json"
             if not approval_path:
@@ -925,7 +1032,8 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
     try:
         app_obj = approval_schema.Approval.load(approval_path)
         report_data = json.loads(report_path.read_text(encoding="utf-8"))
-        approval_schema.validate_approval_against_report(app_obj, report_data)
+        _require_excel_preview(report_data, report_data.get("preview_hash"))
+        approval_schema.validate_approval_against_report(app_obj, report_data, require_report_hash=True)
     except approval_schema.ApprovalExpiredError:
         raise HTTPException(
             status_code=400,
@@ -942,40 +1050,38 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
     out_dir = Path("output") / f"writer_web_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    from odoo_config_manager import use_odoo_scope
+
+    binding = _approved_excel_target(report_data, input_path, req.company_id)
+    cfg = binding.config
     try:
         gw_cls = _get_write_gateway_cls()
-        repo_cls = _get_readonly_repo_cls()
         writer_mod = _get_writer_module()
 
-        gw = gw_cls(
-            os.environ["ODOO_URL"], os.environ["ODOO_DB"], os.environ["ODOO_USERNAME"], os.environ["ODOO_API_KEY"]
-        )
-        repo = repo_cls()
-        target_company_id = req.company_id
-        if not target_company_id:
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                target_company_id = 1
-
-        result = writer_mod.run_writer(
-            str(input_path),
-            str(report_path),
-            str(approval_path),
-            str(out_dir),
-            repo,
-            gw,
-            company_id=target_company_id,
-            max_rows=req.max_rows,
-        )
+        gw = gw_cls(cfg["url"], cfg["db"], cfg["username"], cfg["api_key"])
+        repo = CompanyScopedReadonlyRepository(binding.company_id, **cfg)
+        with use_odoo_scope(binding):
+            result = writer_mod.run_writer(
+                str(input_path),
+                str(report_path),
+                str(approval_path),
+                str(out_dir),
+                repo,
+                gw,
+                company_id=binding.company_id,
+                max_rows=req.max_rows,
+            )
 
         try:
             from agents.agent_events_service import emit_agent_event
             run_id_val = result.get("run_id") or req.run_id or "run_write"
-            emit_agent_event(run_id_val, "katib", "execute_write", decision=f"تنفيذ كتابة {result.get('written_count', 0)} سجلاً في Odoo", reasoning="تنفيذ أوامر الاعتماد الصريحة بنجاح", status="success")
-            emit_agent_event(run_id_val, "sijil", "audit_record", decision="توثيق العملية في سجل التدقيق اللاتراجعي", reasoning="حفظ البصمة الأمنية للعملية ونتائج التحقق الراجع", status="success")
+            execution_status = _excel_execution_status(result)
+            emit_agent_event(run_id_val, "katib", "execute_write", decision=f"تنفيذ كتابة {result.get('written_count', 0)} سجلاً في Odoo", reasoning="تنفيذ أوامر الاعتماد الصريحة بنجاح", status=execution_status)
+            emit_agent_event(run_id_val, "sijil", "audit_record", decision="توثيق العملية في سجل التدقيق اللاتراجعي", reasoning="حفظ البصمة الأمنية للعملية ونتائج التحقق الراجع", status=execution_status)
         except Exception:
             pass
+    except ExecutionStopped as stopped:
+        return {"status": stopped.status, "execution_status": stopped.status, "response": str(stopped)}
     except (writer.WriterAbort, EnvironmentGuardError) as exc:
         if isinstance(exc, writer.WriterAbort):
             if exc.code == writer.ABORT_APPROVAL_EXPIRED:
@@ -990,7 +1096,7 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
                 )
         raise HTTPException(status_code=400, detail=f"توقف الأمان (ABORT): {exc}")
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"خطأ أثناء الإنشاء: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail=f"تعذر إكمال التنفيذ ({type(exc).__name__}).")
 
     telegram_status = {"sent": False, "status": "skipped", "reason": "Not configured"}
     if telegram_notifier.is_telegram_configured():
@@ -998,15 +1104,17 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
             tg_text = telegram_notifier.format_writer_notification(result)
             telegram_status = telegram_notifier.send_telegram_notification(tg_text)
         except Exception as exc:
-            telegram_status = {"sent": False, "status": "error", "reason": str(exc)}
+            telegram_status = {"sent": False, "status": "error", "reason": type(exc).__name__}
 
     audit_log_access("/write", request, {
         "report": str(report_path),
         "created_count": result.get("footer", {}).get("status_counts", {}).get("created", 0),
     })
 
+    execution_status = _excel_execution_status(result)
     return {
-        "status": "success",
+        "status": "success" if execution_status == "completed" else execution_status,
+        "execution_status": execution_status,
         "result": result,
         "telegram": telegram_status,
         "results_path": result.get("results_path"),
@@ -1018,78 +1126,84 @@ def execute_writer_endpoint(req: WriteRequest, request: Request) -> Dict[str, An
 @router.get("/api/write/{run_id}/stream")
 async def stream_writer_results(run_id: str, request: Request):
     """Server-Sent Events streaming writer_results_*.jsonl line by line as it is written."""
+    from starlette.background import BackgroundTask
+    from sijil_audit_service import SijilAuditService
+
+    verify_api_auth(request)
+    _safe_operation_id(run_id)
     audit_log_access(f"/write/{run_id}/stream", request)
+    service = SijilAuditService(operation_visible=lambda record: require_visible(record))
+
+    def require_visible(record):
+        try:
+            require_operation_owner(request, record)
+        except HTTPException:
+            return False
+        return True
+
+    def open_ledger():
+        path = service._writer_results_path(run_id)
+        if path is None:
+            raise HTTPException(404, "سجل التنفيذ غير متاح.")
+        try:
+            handle = path.open(encoding="utf-8")
+        except OSError as exc:
+            raise HTTPException(404, "سجل التنفيذ غير متاح.") from exc
+        try:
+            header = service._writer_header_for_reader(path, json.loads(handle.readline()))
+            if header is None:
+                raise HTTPException(404, "سجل التنفيذ غير متاح.")
+            return handle, header
+        except (ValueError, OSError) as exc:
+            handle.close()
+            raise HTTPException(404, "سجل التنفيذ غير متاح.") from exc
+        except HTTPException:
+            handle.close()
+            raise
+
+    handle, header = await asyncio.to_thread(open_ledger)
 
     async def event_generator():
-        results_file: Optional[Path] = None
-        start_wait = time.time()
-
-        while time.time() - start_wait < 15:
-            candidates = list(Path("output").glob(f"**/writer_results_*{run_id}*.jsonl"))
-            if not candidates:
-                candidates = list(Path("output").glob(f"**/*{run_id}*/**/writer_results*.jsonl"))
-            if not candidates:
-                all_recent = sorted(Path("output").glob("**/writer_results*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-                for c in all_recent[:5]:
-                    try:
-                        first_line = c.read_text(encoding="utf-8").splitlines()[0]
-                        if run_id in first_line:
-                            candidates = [c]
-                            break
-                    except Exception:
-                        pass
-            if candidates:
-                results_file = candidates[0]
-                break
-            await asyncio.sleep(0.5)
-
-        if not results_file or not results_file.exists():
-            yield f"event: error\ndata: {json.dumps({'error': 'لم يتم العثور على سجل نتائج الإنشاء لهذا الفحص'})}\n\n"
-            return
-
-        with open(results_file, "r", encoding="utf-8") as f:
-            last_pos = 0
-            is_finished = False
+        try:
+            yield f"data: {json.dumps(header, ensure_ascii=False)}\n\n"
             idle_count = 0
-            while not is_finished and idle_count < 30:
-                f.seek(last_pos)
-                lines = f.readlines()
-                last_pos = f.tell()
-
-                if lines:
-                    idle_count = 0
-                    for line in lines:
-                        clean_line = line.strip()
-                        if clean_line:
-                            yield f"data: {clean_line}\n\n"
-                            try:
-                                parsed = json.loads(clean_line)
-                                if parsed.get("record_type") == "footer":
-                                    is_finished = True
-                                    yield f"event: done\ndata: {json.dumps({'status': 'finished'})}\n\n"
-                                    break
-                            except Exception:
-                                pass
-                else:
+            while idle_count < 30 and not await request.is_disconnected():
+                position = handle.tell()
+                line = handle.readline()
+                if not line.endswith("\n"):
+                    handle.seek(position)
                     idle_count += 1
                     await asyncio.sleep(0.5)
+                    continue
+                idle_count = 0
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    break
+                if not isinstance(record, dict) or record.get("record_type") not in {"row", "footer"}:
+                    break
+                record = await asyncio.to_thread(service._writer_record_for_reader, record)
+                if record is None:
+                    continue
+                yield f"data: {json.dumps(record, ensure_ascii=False)}\n\n"
+                if record["record_type"] == "footer":
+                    yield 'event: done\ndata: {"status": "finished"}\n\n'
+                    break
+        finally:
+            handle.close()
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(event_generator(), media_type="text/event-stream",
+                             background=BackgroundTask(handle.close))
 
 
 @router.post("/api/approve-and-execute")
 def approve_and_execute_endpoint(req: QuickApproveAndExecuteRequest, request: Request) -> Dict[str, Any]:
     """Composite endpoint for automated workflows (n8n/Telegram) to approve and write in one step."""
     verify_write_auth(request)
-    output_root = Path("output")
-    matching_folders = list(output_root.glob(f"{req.run_id}_*"))
-    if not matching_folders and (output_root / req.run_id).is_dir():
-        matching_folders = [output_root / req.run_id]
-
-    if not matching_folders:
+    run_dir = _preview_run_dir(Path("output"), req.run_id)
+    if run_dir is None:
         raise HTTPException(status_code=404, detail=f"لم يتم العثور على فحص بالمعرف: {req.run_id}")
 
-    run_dir = matching_folders[0]
     report_file = run_dir / "dry_run_report.json"
     if not report_file.exists():
         raise HTTPException(status_code=404, detail=f"ملف التقرير غير موجود في مجلد الفحص: {run_dir}")
@@ -1098,6 +1212,8 @@ def approve_and_execute_endpoint(req: QuickApproveAndExecuteRequest, request: Re
         report_data = json.loads(report_file.read_text(encoding="utf-8"))
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"تعذر قراءة التقرير: {exc}")
+
+    _require_excel_preview(report_data, req.preview_hash)
 
     input_path = None
     session_file = run_dir / "telegram_session.json"
@@ -1134,47 +1250,50 @@ def approve_and_execute_endpoint(req: QuickApproveAndExecuteRequest, request: Re
             detail=f"عدد الصفوف المقبولة ({len(accepted_rows)}) يتجاوز الحد المسموح به للتنفيذ ({req.max_rows}).",
         )
 
+    from approval_plan_schema import write_approval_json
+    from odoo_config_manager import use_odoo_scope
+
+    binding = _approved_excel_target(report_data, input_path, req.company_id)
+    cfg = binding.config
+    try:
+        claim = approval_schema.claim_report_execution(report_file)
+    except approval_schema.ApprovalAlreadyConsumedError as exc:
+        raise HTTPException(409, "سبق بدء تنفيذ هذا التقرير. راجع نتيجته قبل إنشاء تقرير جديد.") from exc
     approval_file = run_dir / "approval.json"
     approval_payload = {
         "run_id": report_data["header"]["run_id"],
         "source_hash": report_data["header"]["source_hash"],
+        "report_hash": approval_schema.approval_report_hash(report_data),
         "source_file_name": input_path.name,
         "approved_by": req.approved_by,
         **approval_schema.new_approval_timestamps(),
         "approved_row_hashes": [r["row_hash"] for r in accepted_rows],
     }
-    with open(approval_file, "w", encoding="utf-8") as f:
-        json.dump(approval_payload, f, ensure_ascii=False, indent=2)
+    write_approval_json(approval_file, approval_payload)
 
     out_dir = Path("output") / f"writer_auto_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     try:
         gw_cls = _get_write_gateway_cls()
-        repo_cls = _get_readonly_repo_cls()
         writer_mod = _get_writer_module()
 
-        gw = gw_cls(
-            os.environ["ODOO_URL"], os.environ["ODOO_DB"], os.environ["ODOO_USERNAME"], os.environ["ODOO_API_KEY"]
-        )
-        repo = repo_cls()
-        target_company_id = req.company_id
-        if not target_company_id:
-            try:
-                target_company_id = repo.get_default_company().get("id", 1)
-            except Exception:
-                target_company_id = 1
-
-        result = writer_mod.run_writer(
-            str(input_path),
-            str(report_file),
-            str(approval_file),
-            str(out_dir),
-            repo,
-            gw,
-            company_id=target_company_id,
-            max_rows=req.max_rows,
-        )
+        gw = gw_cls(cfg["url"], cfg["db"], cfg["username"], cfg["api_key"])
+        repo = CompanyScopedReadonlyRepository(binding.company_id, **cfg)
+        with use_odoo_scope(binding):
+            result = writer_mod.run_writer(
+                str(input_path),
+                str(report_file),
+                str(approval_file),
+                str(out_dir),
+                repo,
+                gw,
+                company_id=binding.company_id,
+                max_rows=req.max_rows,
+                _claimed_report=claim,
+            )
+    except ExecutionStopped as stopped:
+        return {"status": stopped.status, "execution_status": stopped.status, "response": str(stopped)}
     except (writer.WriterAbort, EnvironmentGuardError) as exc:
         if isinstance(exc, writer.WriterAbort):
             if exc.code == writer.ABORT_APPROVAL_EXPIRED:
@@ -1189,7 +1308,7 @@ def approve_and_execute_endpoint(req: QuickApproveAndExecuteRequest, request: Re
                 )
         raise HTTPException(status_code=400, detail=f"توقف الأمان (ABORT): {exc}")
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"خطأ أثناء الإنشاء في Odoo: {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail=f"تعذر إكمال التنفيذ ({type(exc).__name__}).")
 
     telegram_status = {"sent": False, "status": "skipped", "reason": "Not configured"}
     if telegram_notifier.is_telegram_configured():
@@ -1197,26 +1316,25 @@ def approve_and_execute_endpoint(req: QuickApproveAndExecuteRequest, request: Re
             tg_text = telegram_notifier.format_writer_notification(result)
             telegram_status = telegram_notifier.send_telegram_notification(tg_text)
         except Exception as exc:
-            telegram_status = {"sent": False, "status": "error", "reason": str(exc)}
+            telegram_status = {"sent": False, "status": "error", "reason": type(exc).__name__}
 
     status_counts = result.get("footer", {}).get("status_counts", {})
     created_count = status_counts.get("created", 0)
     failed_count = status_counts.get("failed", 0)
     skipped_count = status_counts.get("skipped", 0)
 
-    created_items = []
-    for r in result.get("rows", []):
-        if r.get("action") == "created":
-            created_items.append({
-                "name": r.get("name", ""),
-                "odoo_id": r.get("odoo_id"),
-                "email": r.get("email", ""),
-            })
+    created_items = [
+        {"name": row.get("attempted_name"), "odoo_id": row.get("odoo_employee_id"),
+         "readback_verified": row.get("verified")}
+        for row in result.get("rows", []) if row.get("status") == writer.STATUS_CREATED
+    ]
 
     audit_log_access("/api/approve-and-execute", request, {"run_id": req.run_id, "created_count": created_count})
 
+    execution_status = _excel_execution_status(result)
     return {
-        "status": "success",
+        "status": "success" if execution_status == "completed" else execution_status,
+        "execution_status": execution_status,
         "run_id": req.run_id,
         "created_count": created_count,
         "failed_count": failed_count,
@@ -1254,6 +1372,7 @@ def download_legacy_template_endpoint():
 @router.get("/api/reports/dry-run/{folder_name}")
 def get_dry_run_report_detail_endpoint(folder_name: str, request: Request) -> Dict[str, Any]:
     """Returns the parsed dry-run report JSON for the specified folder or operation_id."""
+    verify_api_auth(request)
     audit_log_access(f"/api/reports/dry-run/{folder_name}", request)
     _safe_operation_id(folder_name)
     report_file = OUTPUT_ROOT / folder_name / "dry_run_report.json"
@@ -1294,9 +1413,16 @@ def get_dry_run_report_detail_endpoint(folder_name: str, request: Request) -> Di
 
     try:
         data = json.loads(report_file.read_text(encoding="utf-8"))
+        _require_dry_run_owner(request, data)
+        from agent_events_service import mask_audit_secrets
+
+        data = mask_audit_secrets(data)
         res = {"status": "success", "report": data}
         if isinstance(data, dict):
             res.update(data)
+        res["report_folder"] = report_file.parent.name
         return res
-    except Exception as exc:
+    except HTTPException:
+        raise
+    except (OSError, ValueError) as exc:
         raise HTTPException(status_code=500, detail=f"خطأ في قراءة ملف التقرير: {exc}")

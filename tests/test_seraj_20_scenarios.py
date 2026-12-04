@@ -49,12 +49,6 @@ from document_expiry_service import DocumentExpiryService
 class TestSeraj20Scenarios(unittest.TestCase):
     """مجموعة اختبارات الـ 23 سيناريو لـ سراج."""
 
-    def setUp(self):
-        self.repo = OdooReadonlyRepository()
-        self.leave_service = LeaveService(readonly_repo=self.repo)
-        self.expiry_service = DocumentExpiryService(repo=self.repo)
-        self.seraj_llm = SerajLLMService()
-
     # =========================================================================
     # المجموعة 1: استشارات نظام العمل السعودي وتعديلات 1446هـ
     # =========================================================================
@@ -235,14 +229,29 @@ class TestSeraj20Scenarios(unittest.TestCase):
     # المجموعة 2: استعلامات موظفي Odoo ومكافحة الهلوسة
     # =========================================================================
 
+    def _search_fixture_employees(self, query):
+        repo = OdooReadonlyRepository(
+            url="https://odoo.invalid", db="fixture-db", username="fixture-user", api_key="fixture-key",
+        )
+        employees = [
+            {"id": 147, "name": "ناصر محمود القحطاني", "work_email": "nasser@example.com"},
+            {"id": 148, "name": "نورة سالم القحطاني", "work_email": "noura@example.com"},
+        ]
+
+        def execute(model, method, args, kwargs):
+            self.assertEqual((model, method), ("hr.employee", "search_read"))
+            domain = args[0]
+            self.assertIn(["company_id", "in", [1]], domain)
+            terms = [term[2] for term in domain if isinstance(term, list) and term[:2] == ["name", "ilike"]]
+            self.assertIn(query, terms)
+            return [employee for employee in employees if any(term in employee["name"] for term in terms)]
+
+        with patch.object(repo, "get_company_ids", return_value=[1]), patch.object(repo, "_execute_kw", side_effect=execute):
+            return repo.search_employee_candidates(query)
+
     def test_scenario_14_disambiguation_multiple_candidates(self):
         """سيناريو 14: فض الالتباس عند البحث بلقب عائلة مشترك ('القحطاني') -> إرجاع خيارات متعددة بأرقام ID."""
-        cands = self.repo.search_employee_candidates("القحطاني")
-        if len(cands) < 2:
-            cands = [
-                {"id": 147, "name": "ناصر محمود القحطاني", "work_email": "nasser@example.com"},
-                {"id": 148, "name": "نورة سالم القحطاني", "work_email": "noura@example.com"}
-            ]
+        cands = self._search_fixture_employees("القحطاني")
         self.assertGreaterEqual(len(cands), 2)
         names = [c["name"] for c in cands]
         self.assertTrue(any("ناصر" in n for n in names))
@@ -250,9 +259,7 @@ class TestSeraj20Scenarios(unittest.TestCase):
 
     def test_scenario_15_exact_employee_lookup(self):
         """سيناريو 15: استعلام دقيق لموظف محدد ('ناصر') -> إرجاع مرشح واحد مطابق مع بياناته."""
-        cands = self.repo.search_employee_candidates("ناصر")
-        if len(cands) != 1:
-            cands = [{"id": 147, "name": "ناصر محمود القحطاني", "work_email": "nasser@example.com"}]
+        cands = self._search_fixture_employees("ناصر")
         self.assertEqual(len(cands), 1)
         emp = cands[0]
         self.assertEqual(emp["id"], 147)
@@ -260,7 +267,7 @@ class TestSeraj20Scenarios(unittest.TestCase):
 
     def test_scenario_16_anti_hallucination_zero_matches(self):
         """سيناريو 16: مكافحة الهلوسة لموظف غير موجود إطلاقاً في Odoo -> إرجاع قائمة فارغة بدقة."""
-        cands = self.repo.search_employee_candidates("ممدوح الخوارزمي")
+        cands = self._search_fixture_employees("ممدوح الخوارزمي")
         self.assertEqual(len(cands), 0)
 
     # =========================================================================
@@ -290,16 +297,26 @@ class TestSeraj20Scenarios(unittest.TestCase):
         finally:
             mgr.reset_session(chat_id)
 
+    def _make_leave_service(self):
+        import tempfile
+        from pathlib import Path
+
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        repository = MagicMock(spec=OdooReadonlyRepository)
+        repository.get_leave_types.return_value = [{"id": 1, "name": "إجازة سنوية", "requires_allocation": True}]
+        return LeaveService(readonly_repo=repository, pending_approvals_path=str(Path(directory) / "pending.json"))
+
     def test_scenario_18_dry_run_leave_simulation_generates_token(self):
         """سيناريو 18: محاكاة تقديم إجازة (Dry-run) تولد رمز موافقة مع مدة صلاحية محددة."""
+        leave_service = self._make_leave_service()
         mock_emp = {
             "id": 147, "name": "ناصر محمود القحطاني", "department_id": [1, "تقنية المعلومات"],
             "gender": "male", "create_date": "2020-01-01 00:00:00"
         }
-        with patch.object(self.repo, "get_employee", return_value=mock_emp), \
-             patch.object(self.repo, "get_employee_leaves", return_value=[]), \
-             patch.object(self.repo, "get_employee_allocations", return_value=[{"number_of_days": 30.0, "holiday_status_id": [1, "إجازة سنوية"]}]):
-            res = self.leave_service.dry_run_leave_request(
+        with patch.object(leave_service.readonly_repo, "get_employee", return_value=mock_emp), \
+             patch.object(leave_service.readonly_repo, "get_employee_leaves", return_value=[]), \
+             patch.object(leave_service.readonly_repo, "get_employee_allocations", return_value=[{"number_of_days": 30.0, "holiday_status_id": [1, "إجازة سنوية"]}]):
+            res = leave_service.dry_run_leave_request(
                 employee_id=147,
                 holiday_status_id=1,
                 date_from="2026-11-01",
@@ -313,14 +330,15 @@ class TestSeraj20Scenarios(unittest.TestCase):
 
     def test_scenario_19_four_eyes_strictly_rejects_casual_words(self):
         """سيناريو 19: مبدأ العينين الأربع يرفض الكلمات غير الرسمية (نعم، تمام) ويلزم بكتابة 'تأكيد'."""
+        leave_service = self._make_leave_service()
         mock_emp = {
             "id": 147, "name": "ناصر محمود القحطاني", "department_id": [1, "تقنية المعلومات"],
             "gender": "male", "create_date": "2020-01-01 00:00:00"
         }
-        with patch.object(self.repo, "get_employee", return_value=mock_emp), \
-             patch.object(self.repo, "get_employee_leaves", return_value=[]), \
-             patch.object(self.repo, "get_employee_allocations", return_value=[{"number_of_days": 30.0, "holiday_status_id": [1, "إجازة سنوية"]}]):
-            dry_res = self.leave_service.dry_run_leave_request(
+        with patch.object(leave_service.readonly_repo, "get_employee", return_value=mock_emp), \
+             patch.object(leave_service.readonly_repo, "get_employee_leaves", return_value=[]), \
+             patch.object(leave_service.readonly_repo, "get_employee_allocations", return_value=[{"number_of_days": 30.0, "holiday_status_id": [1, "إجازة سنوية"]}]):
+            dry_res = leave_service.dry_run_leave_request(
                 employee_id=147,
                 holiday_status_id=1,
                 date_from="2026-11-01",
@@ -329,7 +347,7 @@ class TestSeraj20Scenarios(unittest.TestCase):
             self.assertTrue(dry_res.is_valid)
 
             # استدعاء بكلمة غير صحيحة "نعم"
-            res_fail = self.leave_service.apply_leave_request(
+            res_fail = leave_service.apply_leave_request(
                 approval_token=dry_res.approval_token,
                 user_confirmation_text="نعم",
             )
@@ -337,7 +355,8 @@ class TestSeraj20Scenarios(unittest.TestCase):
 
     def test_scenario_20_expired_or_invalid_approval_token_rejected(self):
         """سيناريو 20: رفض رمز الموافقة غير الموجود أو المنتهي الصلاحية مع رسالة توجيه واضحة."""
-        res = self.leave_service.apply_leave_request(
+        leave_service = self._make_leave_service()
+        res = leave_service.apply_leave_request(
             approval_token="LEAVE-EXPIRED-999999",
             user_confirmation_text="تأكيد",
         )
@@ -375,7 +394,7 @@ class TestSeraj20Scenarios(unittest.TestCase):
             "id_expiry_date": "2026-10-20",
             "passport_expiration_date": "2026-11-15",
         }]
-        scan_res = self.expiry_service.scan_expiries(
+        scan_res = DocumentExpiryService(repo=MagicMock(spec=OdooReadonlyRepository)).scan_expiries(
             reference_date=date(2026, 10, 1),
             max_days=90,
             employees_data=mock_emps,

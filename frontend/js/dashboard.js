@@ -96,6 +96,11 @@ async function promptForApiToken() {
 }
 
 async function apiFetch(url, options = {}) {
+  if (selectedCompanyId != null && /^\/api\/(memory\/|seraj\/session(?:s|\/))/.test(url)) {
+    const scopedUrl = new URL(url, window.location.origin);
+    scopedUrl.searchParams.set("company_id", selectedCompanyId);
+    url = scopedUrl.pathname + scopedUrl.search;
+  }
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers);
   const storedToken = getApiToken();
@@ -106,7 +111,7 @@ async function apiFetch(url, options = {}) {
     signal: options.signal || AbortSignal.timeout(method === "POST" ? 120000 : 30000),
   });
   const response = await send();
-  if (response.status !== 401 || method === "GET" || options.silentAuth) {
+  if (response.status !== 401 || (method === "GET" && !options.promptAuth) || options.silentAuth) {
     return response;
   }
   const token = await requestOperatorToken();
@@ -133,6 +138,7 @@ function debounce(func, wait = 250) {
 // 2. GLOBAL STATE
 // =========================================================================
 let currentOperationId = null;
+const presentedExcelPreviews = new Map();
 let lastEventSequence = 0;
 let pollingInterval = null;
 let selectedCompanyId = null;
@@ -235,6 +241,7 @@ const STATUS_MAP_AR = {
   waiting_user_clarification: "ينتظر توضيح المستخدم",
   waiting_clarification: "ينتظر توضيح المستخدم",
   waiting_approval: "ينتظر الاعتماد",
+  partial: "تنفيذ جزئي",
   executing_write: "ينفذ التعديل",
   verifying_result: "يتحقق من النتيجة",
   documenting_audit: "يوثق العملية",
@@ -514,6 +521,7 @@ function handleTabNavigation(event) {
 // 4. SYSTEM STATUS & CONNECTION (LIVE SOURCE)
 // =========================================================================
 let settingsFormInitialized = false;
+let lastCapabilityScope;
 
 async function loadSystemStatus(forceFill = false) {
   try {
@@ -555,6 +563,13 @@ async function loadSystemStatus(forceFill = false) {
           '<option value="">لا توجد شركات متاحة</option>';
         compSelect.disabled = true;
         renderCompaniesOverview([]);
+      }
+
+      const capabilityScope = JSON.stringify([data.odoo?.connected, data.odoo?.url,
+        data.odoo?.database, data.odoo?.username, compSelect?.value]);
+      if (capabilityScope !== lastCapabilityScope) {
+        lastCapabilityScope = capabilityScope;
+        document.dispatchEvent(new Event("odoo-capability-scope-change"));
       }
 
       // Populate inputs ONLY on first load (if empty) or if explicitly requested via forceFill
@@ -996,6 +1011,7 @@ async function saveConnectionSettings(e) {
     document.getElementById("settingsApiKey").value = "";
     currentOperationId = null;
     currentChatId = `web_${crypto.randomUUID()}`;
+    document.dispatchEvent(new Event("odoo-capability-scope-change"));
     await loadSystemStatus();
     message.innerHTML =
       '<span style="color: var(--color-phosphor-green); font-weight: bold; font-size: 14px;">تم حفظ الاتصال والتحقق منه بنجاح تم إلغاء قفل كافة أقسام المنظومة.</span>';
@@ -1041,6 +1057,7 @@ async function clearAndResetConnection() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "تعذر مسح الاتصال");
+    document.dispatchEvent(new Event("odoo-capability-scope-change"));
     message.innerHTML =
       '<span style="color: var(--color-phosphor-green); font-weight: bold; font-size: 14px;">تم مسح وحذف بيانات الاتصال القديمة بالكامل. أصبحت الحقول فارغة ويمكنك الآن إدخال بيانات القاعدة الجديدة.</span>';
     await loadSystemStatus();
@@ -2040,20 +2057,29 @@ function toggleReasoning(el) {
 let chatAbortController = null;
 
 async function stopCurrentSerajOperation() {
-  if (chatAbortController) {
-    try { chatAbortController.abort(); } catch (e) { }
-  }
+  let message = "أُوقف انتظار الرد في المتصفح. لم يؤكد الخادم إيقاف العملية.";
   if (currentOperationId) {
     try {
-      await fetch(`/api/seraj/cancel/${currentOperationId}`, { method: "POST" });
-    } catch (e) { }
+      const response = await apiFetch(`/api/seraj/cancel/${currentOperationId}`, { method: "POST" });
+      const data = await response.json();
+      if (response.ok) {
+        currentOperationStatus = data.execution_status;
+        message = data.message || (data.execution_status === "inconclusive"
+          ? "توقفت الطلبات اللاحقة. النتيجة غير محسومة." : "توقف التنفيذ.");
+      } else if (response.status === 409) {
+        message = data.detail || message;
+      }
+    } catch (error) {
+      // The browser can stop waiting even when the server has not confirmed a stop.
+    }
   }
+  if (chatAbortController) chatAbortController.abort();
   stopLiveEventPolling();
   hideTypingIndicator();
   setChatButtonStopping(false);
   setSerajIdle();
   chatRequestInFlight = false;
-  appendSerajMessage("⏹ تم إيقاف استجابة سراج والوكلاء بناءً على طلبك.");
+  appendSerajMessage(message);
 }
 
 function setChatButtonStopping(isStopping) {
@@ -2069,6 +2095,31 @@ function setChatButtonStopping(isStopping) {
     btn.classList.remove("is-stopping");
     btn.setAttribute("aria-label", "أرسل الرسالة");
     btn.innerHTML = `<span>إرسال</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"></line><polygon points="22 2 15 22 11 13 2 9 22 2"></polygon></svg>`;
+  }
+}
+
+function applyChatResponseScope(data, message) {
+  if (data.session_changed) {
+    const messages = document.getElementById("chatMessages");
+    for (const child of Array.from(messages?.children || [])) {
+      if (child.id !== "typingIndicator") child.remove();
+    }
+    hideHitlGate();
+    appendUserMessage(message, data.user_timestamp);
+  }
+  currentChatId = data.chat_id;
+  if (data.company_id != null && data.company_id !== selectedCompanyId) {
+    selectedCompanyId = data.company_id;
+    const selector = document.getElementById("companySelector");
+    if (selector && Array.from(selector.options).some(option => option.value === String(data.company_id))) {
+      selector.value = String(data.company_id);
+      document.dispatchEvent(new Event("odoo-capability-scope-change"));
+      const status = document.getElementById("settingsSelectedCompany");
+      if (status) status.textContent = `الشركة المختارة: ${selector.selectedOptions[0].textContent.trim()}`;
+    }
+    Object.assign(window.hrReferenceOptions, { departments: [], jobs: [] });
+    loadHrReferenceOptions();
+    if (window.cachedCompanies) renderCompaniesOverview(window.cachedCompanies);
   }
 }
 
@@ -2125,7 +2176,9 @@ async function handleChatSubmit(e) {
     });
 
     const data = await res.json();
+    if (currentChatId !== payload.chat_id) return;
     if (data.status === "success") {
+      applyChatResponseScope(data, text);
       currentOperationId = data.operation_id || currentOperationId;
       currentOperationStatus = data.operation?.status;
       if (activeBadge) activeBadge.textContent = currentOperationId;
@@ -2157,10 +2210,10 @@ async function handleChatSubmit(e) {
         startLiveEventPolling(currentOperationId);
       }
     } else {
-      appendSerajMessage(
+      appendSerajMessage(data.response || (
         "عذراً، واجه سراج صعوبة في معالجة طلبك: " +
-        (data.detail || "خطأ غير معروف"),
-      );
+        (data.detail || "خطأ غير معروف")
+      ));
     }
   } catch (err) {
     if (err.name === "AbortError") {
@@ -2193,6 +2246,7 @@ async function handleApprovePlan() {
       body: JSON.stringify({
         chat_id: currentChatId,
         operation_id: currentOperationId,
+        ...presentedExcelPreviews.get(currentOperationId),
       }),
     });
     const data = await res.json();
@@ -2290,6 +2344,9 @@ async function handleFileUpload(input) {
       if (data.dry_run_report) {
         if (data.dry_run_report.summary) {
           const r = data.dry_run_report;
+          if (r.preview_hash) {
+            presentedExcelPreviews.set(currentOperationId, { report_folder: r.folder, preview_hash: r.preview_hash });
+          }
           const tmplTitle =
             r.template_title || r.summary?.template_title || "";
           const tmplLine = tmplTitle
@@ -2550,8 +2607,8 @@ function appendSerajMessage(
               يرجى اختيار أحد الإجراءين المعتمدين بخصوص «${escapeHtml(target)}»:
             </div>
             <div class="action-buttons-group">
-              <button class="btn btn-sm btn-primary" onclick="handleClarificationChoice('أرشفة')">أرشفة آمنة (المسار الموصى به)</button>
-              <button class="btn btn-sm btn-danger" onclick="handleClarificationChoice('حذف نهائي')">حذف نهائي محكوم</button>
+              <button class="btn btn-sm btn-primary" onclick="handleClarificationChoice('archive', '${escapeHtml(pendingClarification.clarification_id || '')}')">أرشفة آمنة (المسار الموصى به)</button>
+              <button class="btn btn-sm btn-danger" onclick="handleClarificationChoice('delete', '${escapeHtml(pendingClarification.clarification_id || '')}')">حذف نهائي محكوم</button>
             </div>
           </div>
         `;
@@ -2637,7 +2694,10 @@ function appendSerajMessage(
   container.scrollTop = container.scrollHeight;
 }
 
-function handleClarificationChoice(choice) {
+function handleClarificationChoice(action, clarificationId) {
+  if (!/^[a-f0-9]{32}$/.test(clarificationId) || !["archive", "delete"].includes(action)) return;
+  const choice = action === "archive" ? "أرشفة" : "حذف نهائي";
+  const requestedChatId = currentChatId;
   appendUserMessage(choice);
   showTypingIndicator();
   setSerajBusy("سراج يوجه الإجراء المحدد…");
@@ -2646,6 +2706,7 @@ function handleClarificationChoice(choice) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       message: choice,
+      clarification_choice: { id: clarificationId, action },
       chat_id: currentChatId,
       operation_id: currentOperationId,
       company_id: selectedCompanyId,
@@ -2653,6 +2714,9 @@ function handleClarificationChoice(choice) {
   })
     .then((r) => r.json())
     .then((data) => {
+      if (currentChatId !== requestedChatId) return;
+      if (data.status !== "success") throw new Error(data.detail || "تعذر استكمال الطلب.");
+      applyChatResponseScope(data, choice);
       if (data.operation_id) currentOperationId = data.operation_id;
       if (data.operation && data.operation.status) currentOperationStatus = data.operation.status;
       appendSerajMessage(
@@ -2880,7 +2944,7 @@ async function loadChatSessions() {
   const selector = document.getElementById("chatSessionSelector");
 
   try {
-    const res = await fetch("/api/seraj/sessions");
+    const res = await apiFetch("/api/seraj/sessions");
     if (!res.ok) return;
     const data = await res.json();
     activeChatSessions = data.sessions || [];
@@ -3932,6 +3996,7 @@ function renderHitlDiffTable(pendingAction) {
 }
 
 function handleHitlValueChange(fieldKey, value) {
+  window.editedHitlPlanId = window.currentHitlPendingAction?.plan_id;
   if (!window.currentHitlPendingValues) window.currentHitlPendingValues = {};
   window.currentHitlPendingValues[fieldKey] = value;
   if (window.currentHitlPendingAction) {
@@ -3996,6 +4061,7 @@ function toggleHitlFieldPicker() {
 }
 
 function addSpecificHitlField(fieldKey) {
+  window.editedHitlPlanId = window.currentHitlPendingAction?.plan_id;
   const menu = document.getElementById("hitlFieldPickerMenu");
   if (menu) menu.style.display = "none";
 
@@ -4014,6 +4080,7 @@ function addHitlFieldRow() {
 }
 
 function deleteHitlField(fieldKey) {
+  window.editedHitlPlanId = window.currentHitlPendingAction?.plan_id;
   const draft = window.currentHitlPendingAction;
   if (draft && (draft.action_type || draft.type) === "create") {
     (draft.removedFields ||= new Set()).add(fieldKey);
@@ -4031,11 +4098,11 @@ async function executeHitlApproval() {
   // 1. Single Action HITL Approval (Employee Create / Update / Delete / Archive)
   if (window.currentHitlPendingAction) {
     const act = window.currentHitlPendingAction;
-    const opId = currentOperationId || act.operation_id;
+    const opId = act.source_operation_id || act.operation_id || currentOperationId;
     const planId = act.plan_id;
-    const modifiedPayload = Object.assign({}, window.currentHitlPendingValues || {});
-    for (const key of act.removedFields || []) {
-      if (!(key in modifiedPayload)) modifiedPayload[key] = "";
+    if (planId && window.editedHitlPlanId === planId) {
+      appendSerajMessage("تغيّرت قيم المعاينة. اطلب معاينة جديدة بالقيم المطلوبة قبل الاعتماد.");
+      return;
     }
 
     hideHitlGate();
@@ -4050,19 +4117,18 @@ async function executeHitlApproval() {
         body: JSON.stringify({
           chat_id: currentChatId,
           operation_id: opId,
-          plan_id: planId,
-          modified_payload: modifiedPayload
+          plan_id: planId
         }),
       });
       const data = await res.json();
-      if (data.status === "success") {
-        appendSerajMessage(data.response, data.pending_action, null, null, null, data.llm_meta);
+      if (data.execution_status || data.status === "success") {
+        appendSerajMessage(data.response || "تعذّر تحديد نتيجة الاعتماد.", data.pending_action, null, null, null, data.llm_meta);
         if (data.operation) {
           updateOperationBadges(data.operation);
           startTimelinePolling(opId);
         }
       } else {
-        appendSerajMessage("❌ فشل تنفيذ العملية عبر «كاتب»: " + (data.detail || data.error || "خطأ غير متوقع"));
+        appendSerajMessage(data.detail || data.error || "تعذّر اعتماد المعاينة.");
       }
     } catch (err) {
       appendSerajMessage("❌ تعذر إرسال إذن الاعتماد: " + err.message);
@@ -4104,16 +4170,9 @@ async function executeHitlAutoFix() {
 }
 
 async function executeHitlCancel() {
-  hideHitlGate();
-  if (pollingInterval) {
-    clearInterval(pollingInterval);
-    pollingInterval = null;
-  }
-  currentOperationStatus = "cancelled";
-
   if (window.currentHitlPendingAction) {
     const act = window.currentHitlPendingAction;
-    const opId = currentOperationId || act.operation_id;
+    const opId = act.source_operation_id || act.operation_id || currentOperationId;
 
     appendUserMessage("إلغاء الأمر");
     showTypingIndicator();
@@ -4129,26 +4188,39 @@ async function executeHitlCancel() {
         }),
       });
       const data = await res.json();
-      appendSerajMessage(data.response || "🚫 تم إلغاء العملية بناءً على طلبك، ولم يتم إجراء أي تعديل أو كتابة في Odoo.");
+      const stoppedStatus = data.execution_status || data.operation?.status;
+      if (!res.ok || data.status !== "success" || !["cancelled", "inconclusive", "failed"].includes(stoppedStatus)) {
+        appendSerajMessage(data.detail || "تعذر تأكيد إلغاء العملية.");
+        return;
+      }
+      currentOperationStatus = stoppedStatus;
+      appendSerajMessage(data.response || "توقفت العملية.");
       if (data.operation) {
         updateOperationBadges(data.operation);
         updateProcessStepper(data.operation.events || [], data.operation);
       }
-    } catch (err) {
-      appendSerajMessage("🚫 تم إلغاء الأمر محلياً.");
-    } finally {
-      hideTypingIndicator();
-      setSerajIdle();
+      hideHitlGate();
       window.currentHitlPendingAction = null;
       window.currentHitlPendingValues = {};
       if (pollingInterval) {
         clearInterval(pollingInterval);
         pollingInterval = null;
       }
-      currentOperationStatus = "cancelled";
+    } catch (err) {
+      appendSerajMessage("تعذر تأكيد إلغاء العملية.");
+    } finally {
+      hideTypingIndicator();
+      setSerajIdle();
     }
     return;
   }
+
+  hideHitlGate();
+  if (pollingInterval) {
+    clearInterval(pollingInterval);
+    pollingInterval = null;
+  }
+  currentOperationStatus = "cancelled";
 
   const condActions = document.getElementById("conditionalActions");
   const hasBatchConditional = condActions && condActions.style.display !== "none";
@@ -4839,8 +4911,7 @@ async function loadRecentAuditMetrics() {
             "—";
           const typeLabel =
             r.type || r.domain_ar || r.domain || "عملية موثقة";
-          const statusOk =
-            r.status_raw === "success" || r.readback_verified;
+          const statusOk = r.readback_verified === true || r.status_raw === "verified";
           let ts = "—";
           if (r.timestamp) {
             const raw = String(r.timestamp);
@@ -5014,7 +5085,7 @@ window.filterSijilTable = function () {
     // 2. Status match
     let matchStatus = true;
     if (window.currentSijilStatus === "verified") {
-      matchStatus = status === "verified" || text.includes("ناجح") || text.includes("مكتمل") || text.includes("100%");
+      matchStatus = status === "verified";
     } else if (window.currentSijilStatus === "review") {
       matchStatus = status === "review" || text.includes("مراجعة") || text.includes("مرفوض") || text.includes("فشل");
     }
@@ -6178,6 +6249,7 @@ document.addEventListener("DOMContentLoaded", function () {
 let dedicatedSelectedFile = null;
 let dedicatedOperationId = null;
 let dedicatedReportFolder = null;
+let dedicatedPreviewHash = null;
 let dedicatedChatId = null;
 let dedicatedBusy = false;
 
@@ -6195,6 +6267,7 @@ function syncDedicatedUploadControls() {
 function resetDedicatedReport(label, message) {
   dedicatedOperationId = null;
   dedicatedReportFolder = null;
+  dedicatedPreviewHash = null;
   dedicatedChatId = null;
   document.getElementById("dedicatedOpBadge").textContent = label;
   document.getElementById("dedicatedResultsTitle").textContent = message;
@@ -6275,9 +6348,10 @@ function handleDedicatedFileSelect(input) {
 
 function processDedicatedFileSelection(file) {
   if (dedicatedBusy) return;
+  const limit = Number(document.getElementById("dedicatedFileInput").dataset.maxBytes);
   const error = !/\.xlsx$/i.test(file.name) ? "اختر ملف Excel بصيغة .xlsx."
     : !file.size ? "الملف فارغ. اختر ملفًا آخر."
-    : file.size > 10 * 1024 * 1024 ? "حجم الملف يتجاوز 10 ميجابايت."
+    : limit > 0 && file.size > limit ? `حجم الملف يتجاوز الحد الأقصى المسموح به (${limit} بايت).`
     : "";
   if (error) {
     clearDedicatedFile();
@@ -6329,6 +6403,7 @@ async function startDedicatedDryRun() {
 
     dedicatedOperationId = data.operation_id;
     dedicatedReportFolder = report.folder;
+    dedicatedPreviewHash = report.preview_hash;
     dedicatedChatId = chatId;
     const total = report.total_rows ?? report.summary?.row_count ?? 0;
     const accepted = report.accepted_count ?? report.summary?.status_counts?.accepted ?? 0;
@@ -6348,7 +6423,7 @@ async function startDedicatedDryRun() {
     approve.textContent = "اعتماد وتنفيذ في Odoo";
     approve.style.removeProperty("background");
     approve.style.removeProperty("color");
-    approve.disabled = accepted === 0;
+    approve.disabled = accepted === 0 || !dedicatedPreviewHash;
     const cancel = document.getElementById("dedicatedCancelBtn");
     cancel.style.display = "";
     cancel.disabled = false;
@@ -6398,6 +6473,13 @@ function renderDryRunReportDrawer(data, targetIdentifier) {
   if (titleEl) titleEl.textContent = "نتيجة فحص Excel — تقرير التدقيق";
 
   const reportData = data && data.report ? data.report : data || {};
+  const uploadOperationId = reportData.header?.upload_operation_id;
+  if (uploadOperationId && reportData.preview_hash && data?.report_folder) {
+    presentedExcelPreviews.set(uploadOperationId, {
+      report_folder: data.report_folder,
+      preview_hash: reportData.preview_hash,
+    });
+  }
   const runId =
     reportData.header?.run_id ||
     reportData.run_id ||
@@ -6734,7 +6816,7 @@ function openDedicatedRejectionDrawer(targetIdentifier = dedicatedReportFolder) 
 
 async function handleDedicatedApprove() {
   if (dedicatedBusy) return;
-  if (!dedicatedOperationId || !dedicatedReportFolder) {
+  if (!dedicatedOperationId || !dedicatedReportFolder || !dedicatedPreviewHash) {
     const statusEl = document.getElementById("dedicatedUploadStatus");
     if (statusEl)
       statusEl.innerHTML =
@@ -6769,6 +6851,7 @@ async function handleDedicatedApprove() {
         chat_id: dedicatedChatId,
         operation_id: dedicatedOperationId,
         report_folder: dedicatedReportFolder,
+        preview_hash: dedicatedPreviewHash,
         approved_by: "مشغّل النظام",
       }),
     });
@@ -6787,16 +6870,13 @@ async function handleDedicatedApprove() {
       if (cancelBtn) cancelBtn.style.display = "none";
 
       if (resultWrap) {
-        const odooBaseUrl = (
-          document.getElementById("settingsUrl")?.value ||
-          "https://edu-training1555.odoo.com"
-        ).replace(/\/+$/, "");
         const respText = data.response || "";
-        const isRecruitment = data.template_type === "recruitment" || respText.includes("التوظيف");
-        const showOdooLink = data.template_type !== "appraisal";
-        const odooDirectLink = isRecruitment
-          ? `${odooBaseUrl}/odoo/recruitment`
-          : `${odooBaseUrl}/odoo/employees`;
+        const isRecruitment = data.template_type === "recruitment";
+        const odooDirectLink = typeof data.odoo_link === "string" && /^https?:\/\//.test(data.odoo_link)
+          ? data.odoo_link : "";
+        const showOdooLink = data.template_type !== "appraisal" && odooDirectLink;
+        const odooLinkUnavailable = data.template_type === "appraisal" ? ""
+          : '<span role="status">رابط Odoo غير متاح لهذا الاتصال.</span>';
         const odooDirectLabel = isRecruitment
           ? "فتح شاشة التوظيف في Odoo ↗"
           : "فتح شاشة الموظفين في Odoo ↗";
@@ -6815,7 +6895,7 @@ async function handleDedicatedApprove() {
                   ${showOdooLink ? `<a href="${escapeHtml(odooDirectLink)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="text-decoration: none; display: inline-flex; align-items: center; gap: 6px;">
                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
                     <span>${odooDirectLabel}</span>
-                  </a>` : ""}
+                  </a>` : odooLinkUnavailable}
                   <button type="button" class="btn btn-sm btn-secondary" onclick="openDedicatedRejectionDrawer()">عرض سجل التدقيق التفصيلي</button>
                   <button type="button" class="btn btn-sm btn-ghost" onclick="resumeOperationInCockpit('${escapeHtml(dedicatedOperationId)}')">متابعة العملية في قمرة العمليات</button>
                 </div>
@@ -7179,8 +7259,10 @@ function renderMemoryFacts(facts) {
               </div>
               <div style="display: flex; align-items: center; gap: 6px;">
                 <span class="badge badge-neutral" style="font-size: 10.5px; font-variant-numeric: tabular-nums;" title="الأهمية ${f.importance}/5">مستوى ${f.importance || 3}/5</span>
+                ${f.read_only ? '' : `
                 <button type="button" class="btn btn-xs btn-secondary" onclick="editMemoryFactInline('${f.id}')" style="font-size: 11px; padding: 3px 8px;">تعديل</button>
                 <button type="button" class="btn btn-xs btn-secondary" onclick="deleteMemoryFact('${f.id}')" style="font-size: 11px; padding: 3px 8px; color: var(--bad, #dc3838);">حذف</button>
+                `}
               </div>
             </div>
             <div style="font-size: 13px; color: var(--ink-2); line-height: 1.6;">${escapeHtml(f.content)}</div>

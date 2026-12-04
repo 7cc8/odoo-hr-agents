@@ -65,7 +65,8 @@ class DeploymentVerifier:
         
         optional_vars = [
             "LLM_PROVIDER",
-            "LANGSMITH_API_KEY",
+            "WRITE_API_TOKEN",
+            "OLLAMA_BASE_URL",
             "ENVIRONMENT",
         ]
         
@@ -88,30 +89,60 @@ class DeploymentVerifier:
         print()
     
     def check_dependencies(self):
-        """Check Python dependencies"""
+        """Check Python dependencies classified by runtime requirement level."""
         print("📦 Checking dependencies...")
-        
+        import importlib.util
+
+        # Required runtime dependencies from requirements.txt
         required_packages = [
-            "langchain",
-            "langgraph",
-            "pandas",
-            "openpyxl",
-            "chromadb",
+            ("fastapi", ("fastapi",)),
+            ("uvicorn", ("uvicorn",)),
+            ("pydantic", ("pydantic",)),
+            ("httpx", ("httpx",)),
+            ("openpyxl", ("openpyxl",)),
+            ("python-dotenv", ("dotenv",)),
+            ("jsonschema", ("jsonschema",)),
+            ("certifi", ("certifi",)),
+            ("python-multipart", ("python_multipart", "multipart")),
         ]
-        
-        missing = []
-        for package in required_packages:
-            try:
-                __import__(package)
-            except ImportError:
-                missing.append(package)
-        
-        if missing:
-            self.add_check("Dependencies", False, 
-                          f"Missing: {', '.join(missing)}")
+        # Optional runtime packages (memory/vector_store.py falls back cleanly when absent)
+        optional_packages = [
+            ("chromadb", ("chromadb",)),
+        ]
+        # Development / test-only packages
+        dev_packages = [
+            ("pytest", ("pytest",)),
+        ]
+
+        missing_required = [
+            label for label, mod_names in required_packages
+            if not any(importlib.util.find_spec(m) is not None for m in mod_names)
+        ]
+        missing_optional = [
+            label for label, mod_names in optional_packages
+            if not any(importlib.util.find_spec(m) is not None for m in mod_names)
+        ]
+        missing_dev = [
+            label for label, mod_names in dev_packages
+            if not any(importlib.util.find_spec(m) is not None for m in mod_names)
+        ]
+
+        if missing_optional:
+            print(f"   ⚠️  Optional runtime packages missing (fallback active): {', '.join(missing_optional)}")
+        if missing_dev:
+            print(f"   ℹ️  Dev/test packages missing (not required for runtime): {', '.join(missing_dev)}")
+
+        if missing_required:
+            self.add_check(
+                "Dependencies",
+                False,
+                f"Missing required: {', '.join(missing_required)}",
+            )
         else:
-            self.add_check("Dependencies", True, 
-                          f"{len(required_packages)} packages installed")
+            details = f"{len(required_packages)} required packages installed"
+            if missing_optional:
+                details += f" (optional missing with fallback: {', '.join(missing_optional)})"
+            self.add_check("Dependencies", True, details)
         print()
     
     def check_agents(self):

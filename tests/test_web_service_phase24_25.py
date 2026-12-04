@@ -7,22 +7,32 @@
 """
 
 import pytest
-from unittest.mock import patch, MagicMock
+from unittest.mock import Mock, patch
 from fastapi.testclient import TestClient
 
 from web_service import app
-from expense_service import ExpenseDryRunResult, ExpenseApplyResult
+from expense_service import ExpenseDryRunResult
 from document_expiry_service import DocumentExpiryScanResult, DocumentExpiryItem
 
 
 @pytest.fixture
-def client():
+def client(monkeypatch, tmp_path):
+    import odoo_config_manager
+    from odoo_expense_write_gateway import OdooExpenseWriteGateway
+
+    monkeypatch.setattr(odoo_config_manager, "CONFIG_FILE", tmp_path / "odoo.json")
+    for key, value in {
+        "ODOO_URL": "https://odoo.invalid",
+        "ODOO_DB": "fixture-db",
+        "ODOO_USER": "fixture-user",
+        "ODOO_API_KEY": "fixture-key",
+    }.items():
+        monkeypatch.setenv(key, value)
     import os
-    headers = {}
-    tok = os.environ.get("WRITE_API_TOKEN", "").strip()
-    if tok:
-        headers["X-API-Key"] = tok
-    return TestClient(app, headers=headers)
+    gateway = Mock(spec=OdooExpenseWriteGateway)
+    monkeypatch.setattr("expense_service.OdooExpenseWriteGateway", Mock(return_value=gateway))
+    yield TestClient(app, headers={"X-API-Key": os.environ["WRITE_API_TOKEN"]})
+    assert gateway.mock_calls == []
 
 
 def test_get_expense_categories(client):
@@ -89,14 +99,6 @@ def test_expense_dry_run_endpoint(client):
 
 
 def test_expense_apply_endpoint_requires_confirmation(client):
-    from expense_service import _SHARED_PENDING_EXPENSE_TOKENS, ExpenseDryRunResult
-    _SHARED_PENDING_EXPENSE_TOKENS["TOK-EXP-123"] = MagicMock(
-        spec=ExpenseDryRunResult,
-        employee_id=15,
-        employee_name="سعيد",
-        total_amount=500.0,
-        reference_code="EXP-1",
-    )
     res = client.post("/api/expenses/apply", json={"approval_token": "TOK-EXP-123", "user_confirmation_text": "نعم"})
     assert res.status_code == 400
     assert "تأكيد" in res.json()["detail"]
@@ -172,8 +174,13 @@ def test_post_scan_expiries_endpoint(client):
 
 
 def test_get_expiries_html_report(client):
-    with patch("document_expiry_service.DocumentExpiryService.render_html_report", return_value="<html><body>Report</body></html>"):
+    scan = DocumentExpiryScanResult(
+        scan_date="2026-10-06", total_employees_scanned=0, total_alerts=0,
+        expired_count=0, critical_count=0, warning_count=0, notice_count=0, safe_count=0,
+        items=[], by_category={}, by_severity={}, by_department={},
+    )
+    with patch("document_expiry_service.DocumentExpiryService.scan_expiries", return_value=scan):
         res = client.get("/api/alerts/expiries/html")
         assert res.status_code == 200
         assert "text/html" in res.headers["content-type"]
-        assert "Report" in res.text
+        assert "2026-10-06" in res.text

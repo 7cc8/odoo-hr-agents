@@ -30,7 +30,6 @@ import asyncio
 import uuid
 import tempfile
 import secrets
-import hashlib
 from xmlrpc.client import Fault, ProtocolError
 from functools import wraps
 from fastapi.routing import APIRoute
@@ -42,22 +41,79 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Request, HTTPException, Form, Header, UploadFile, File
+from fastapi import APIRouter, Request, Response, HTTPException, Form, Header, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse
 from pydantic import BaseModel
 
-from api.common import audit_log_access, verify_write_auth
+from api.common import (
+    _SESSION_COOKIE,
+    audit_log_access,
+    browser_session_owner,
+    require_operation_owner,
+    verify_api_auth,
+    verify_write_auth,
+)
+from execution_control import ExecutionStopped, check_execution, execution_scope
+from seraj_session_manager import use_session_owner
 from odoo_readonly_repository import OdooReadonlyRepository
 import telegram_notifier
-from odoo_config_manager import get_active_odoo_config
+from odoo_config_manager import OdooConnectionScopeError, current_odoo_scope, resolve_legacy_service_connection
 
 class HRServiceRoute(APIRoute):
     def get_route_handler(self):
         handler = super().get_route_handler()
+        query_fields = {param.alias for param in self.dependant.query_params}
 
         async def call(request):
             try:
-                return await handler(request)
+                selectors = request.query_params
+                if "connection_id" not in query_fields and any(
+                    value != "default" for value in selectors.getlist("connection_id")
+                ):
+                    raise OdooConnectionScopeError("هذا المسار يدعم اتصال Odoo الأساسي فقط.")
+                if "company_id" in selectors and "company_id" not in query_fields:
+                    raise OdooConnectionScopeError("هذا المسار لا يدعم تحديد نطاق المنشأة.")
+                approval_route = request.url.path.endswith(("/dry-run", "/apply"))
+                if not approval_route:
+                    return await handler(request)
+                cookie_response: Optional[Response] = None
+                if _SESSION_COOKIE in request.cookies:
+                    owner = browser_session_owner(request)
+                elif request.url.path in ("/api/warnings/dry-run", "/api/letters/dry-run") and (
+                    request.headers.get("X-API-Key")
+                    or request.headers.get("Authorization")
+                    or request.headers.get("X-Auth-Token")
+                ):
+                    cookie_response = Response()
+                    owner = browser_session_owner(request, cookie_response)
+                else:
+                    owner = None
+                with use_session_owner(owner), execution_scope() as control:
+                    try:
+                        response = await handler(request)
+                        control.finish()
+                        if cookie_response is not None:
+                            for cookie_header in cookie_response.headers.getlist("set-cookie"):
+                                response.headers.append("set-cookie", cookie_header)
+                        return response
+                    except asyncio.CancelledError:
+                        control.stop("waiter_disconnected")
+                        raise
+                    except (HTTPException, OSError, ProtocolError):
+                        check_execution()
+                        if control.write_dispatched:
+                            return JSONResponse({
+                                "status": "inconclusive",
+                                "detail": "أُرسل طلب الكتابة وتعذّر تأكيد نتيجته. راجع العملية دون إعادة التنفيذ.",
+                            }, status_code=409)
+                        raise
+                    except Exception:
+                        check_execution()
+                        raise
+            except ExecutionStopped as stopped:
+                return JSONResponse({"status": stopped.status, "detail": str(stopped)}, status_code=409)
+            except OdooConnectionScopeError as exc:
+                raise HTTPException(403, str(exc)) from exc
             except ProtocolError as exc:
                 if exc.errcode == 429:
                     raise HTTPException(429, "بلغ اتصال Odoo حد الطلبات. أعد المحاولة بعد قليل.") from exc
@@ -136,29 +192,76 @@ class LeaveApplyPayload(BaseModel):
 _global_leave_service: Optional[LeaveService] = None
 
 
+@_serialize_initialization
 def get_leave_service_instance() -> LeaveService:
     mocked = _resolve_service_from_mock("get_leave_service_instance", get_leave_service_instance)
     if mocked is not None:
         return mocked
     global _global_leave_service
     active = _resolve_global("_global_leave_service", _global_leave_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_leave_service or scope.matches_repository(active.readonly_repo)):
         return active
-    if _global_leave_service is None:
-        repo = OdooReadonlyRepository()
-        gw = None
-        try:
-            gw = OdooLeaveWriteGateway(
-                url=repo.url,
-                db=repo.db,
-                login=repo.username,
-                password=repo.api_key
-            )
-        except Exception:
-            pass
-        _global_leave_service = LeaveService(readonly_repo=repo, write_gateway=gw)
+    repo = OdooReadonlyRepository(**scope.require_credentials())
+    gw = None
+    try:
+        gw = OdooLeaveWriteGateway(
+            url=repo.url,
+            db=repo.db,
+            login=repo.username,
+            password=repo.api_key
+        )
+    except Exception:
+        pass
+    _global_leave_service = LeaveService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_leave_service", _global_leave_service)
     return _global_leave_service
+
+@router.get("/api/capabilities")
+@execution_scope()
+def get_odoo_capabilities_endpoint(request: Request, company_id: int, connection_id: str | None = None):
+    from api.common import verified_odoo_scope
+    from odoo_agent_tools import list_odoo_capabilities
+    from odoo_config_manager import use_odoo_scope
+
+    verify_api_auth(request)
+    scope = verified_odoo_scope(connection_id, company_id)
+    with use_odoo_scope(scope):
+        return list_odoo_capabilities()
+
+
+@router.post("/api/capabilities/proposal")
+@execution_scope()
+def propose_odoo_mapping_endpoint(
+    request: Request, company_id: int, model: str, label_field: str, connection_id: str | None = None,
+):
+    from api.common import verified_odoo_scope
+    from fahas_service import get_fahas_service
+    from odoo_capability_service import (
+        _RPC_FAILURES,
+        CapabilityResolver,
+        classify_read_failure,
+    )
+    from odoo_config_manager import use_odoo_scope
+    from odoo_verified_mapping import inferred_reference, reference_requirement
+
+    verify_api_auth(request)
+    try:
+        reference_requirement(model, label_field)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    scope = verified_odoo_scope(connection_id, company_id)
+    with use_odoo_scope(scope):
+        try:
+            repository = get_fahas_service().get_repository(scope.connection_id)
+            proposal = inferred_reference(scope, repository, CapabilityResolver(), model, label_field)
+        except _RPC_FAILURES as exc:
+            proposal = {"kind": "inferred", "status": classify_read_failure(exc, model)}
+        audit_log_access("/api/capabilities/proposal", request, {
+            "model": model, "company_id": scope.company_id, "status": proposal["status"],
+        })
+        return proposal
 
 
 @router.get("/api/leaves/types")
@@ -266,24 +369,27 @@ def apply_leave_endpoint(payload: LeaveApplyPayload, request: Request) -> Dict[s
         user_confirmation_text=payload.confirmation_text,
     )
 
-    if not exec_result.success:
+    status = exec_result.execution_status
+    if not exec_result.success and status is None:
         raise HTTPException(status_code=400, detail=exec_result.message_ar)
 
     # إرسال إشعار تيليقرام فوري عند اكتمال إنشاء الإجازة بنجاح
-    try:
-        telegram_notifier.send_telegram_notification(
-            f"🌴 <b>اعتماد طلب إجازة جديد في أودو</b>\n\n"
-            f"👤 الموظف: <b>{exec_result.employee_name}</b> (#{exec_result.employee_id})\n"
-            f"📋 نوع الإجازة: <b>{exec_result.leave_type_name}</b>\n"
-            f"📅 المدة: <b>{exec_result.number_of_days} يوماً</b> (من {exec_result.request_date_from} إلى {exec_result.request_date_to})\n"
-            f"🔖 رقم السجل في أودو: <code>#{exec_result.leave_id}</code>\n"
-            f"✅ التحقق المستقل: ناجح (Readback Verified)"
-        )
-    except Exception:
-        pass
+    if exec_result.success:
+        try:
+            telegram_notifier.send_telegram_notification(
+                f"🌴 <b>اعتماد طلب إجازة جديد في أودو</b>\n\n"
+                f"👤 الموظف: <b>{exec_result.employee_name}</b> (#{exec_result.employee_id})\n"
+                f"📋 نوع الإجازة: <b>{exec_result.leave_type_name}</b>\n"
+                f"📅 المدة: <b>{exec_result.number_of_days} يوماً</b> (من {exec_result.request_date_from} إلى {exec_result.request_date_to})\n"
+                f"🔖 رقم السجل في أودو: <code>#{exec_result.leave_id}</code>\n"
+                f"✅ التحقق المستقل: ناجح (Readback Verified)"
+            )
+        except Exception:
+            pass
 
     return {
-        "status": "success",
+        "status": "success" if exec_result.success else status,
+        "execution_status": status,
         "leave_id": exec_result.leave_id,
         "employee_id": exec_result.employee_id,
         "employee_name": exec_result.employee_name,
@@ -332,30 +438,31 @@ class AttendanceApplyPayload(BaseModel):
 _global_attendance_service: Optional[AttendanceService] = None
 
 
+@_serialize_initialization
 def get_attendance_service_instance() -> AttendanceService:
     mocked = _resolve_service_from_mock("get_attendance_service_instance", get_attendance_service_instance)
     if mocked is not None:
         return mocked
     global _global_attendance_service
     active = _resolve_global("_global_attendance_service", _global_attendance_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_attendance_service or scope.matches_repository(active.readonly_repo)):
         return active
-    if _global_attendance_service is None:
-        repo = OdooReadonlyRepository()
-        gw = None
-        try:
-            gw = OdooAttendanceWriteGateway(
-                url=repo.url,
-                db=repo.db,
-                login=repo.username,
-                password=repo.api_key,
-            )
-        except Exception:
-            pass
-        _global_attendance_service = AttendanceService(readonly_repo=repo, write_gateway=gw)
+    repo = OdooReadonlyRepository(**scope.require_credentials())
+    gw = None
+    try:
+        gw = OdooAttendanceWriteGateway(
+            url=repo.url,
+            db=repo.db,
+            login=repo.username,
+            password=repo.api_key,
+        )
+    except Exception:
+        pass
+    _global_attendance_service = AttendanceService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_attendance_service", _global_attendance_service)
     return _global_attendance_service
-
 
 @router.get("/api/attendance/summary/{employee_id}")
 def get_attendance_summary_endpoint(
@@ -458,15 +565,18 @@ def check_in_endpoint(payload: AttendanceActionPayload, request: Request) -> Dic
     audit_log_access("/api/attendance/check-in", request, {"employee_id": payload.employee_id})
     service = get_attendance_service_instance()
     res = service.record_check_in(employee_id=payload.employee_id, confirmation_text=payload.confirmation_text)
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "attendance_id": res.attendance_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
         "action": res.action_type,
         "timestamp": res.timestamp_recorded,
+        "readback_verified": res.readback_verified,
         "message_ar": res.message_ar,
     }
 
@@ -478,16 +588,19 @@ def check_out_endpoint(payload: AttendanceActionPayload, request: Request) -> Di
     audit_log_access("/api/attendance/check-out", request, {"employee_id": payload.employee_id})
     service = get_attendance_service_instance()
     res = service.record_check_out(employee_id=payload.employee_id, confirmation_text=payload.confirmation_text)
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "attendance_id": res.attendance_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
         "action": res.action_type,
         "worked_hours": res.worked_hours,
         "overtime_hours": res.overtime_hours,
+        "readback_verified": res.readback_verified,
         "message_ar": res.message_ar,
     }
 
@@ -499,10 +612,12 @@ def apply_attendance_endpoint(payload: AttendanceApplyPayload, request: Request)
     audit_log_access("/api/attendance/apply", request, {"token": payload.approval_token})
     service = get_attendance_service_instance()
     res = service.apply_attendance_entry(approval_token=payload.approval_token, confirmation_text=payload.confirmation_text)
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "attendance_id": res.attendance_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
@@ -523,10 +638,10 @@ from disciplinary_service import (
     DisciplinaryDryRunResult,
     DisciplinaryExecutionResult,
 )
-from odoo_disciplinary_write_gateway import OdooDisciplinaryWriteGateway
 
 
 class DisciplinaryDryRunPayload(BaseModel):
+    state: str = "action"
     employee_id: int
     discipline_date: str
     discipline_reason: str
@@ -550,39 +665,29 @@ class DisciplinaryApplyPayload(BaseModel):
 _global_disciplinary_service: Optional[DisciplinaryService] = None
 
 
-@_serialize_initialization
-def get_disciplinary_service_instance() -> DisciplinaryService:
-    mocked = _resolve_service_from_mock("get_disciplinary_service_instance", get_disciplinary_service_instance)
-    if mocked is not None:
-        return mocked
-    global _global_disciplinary_service
-    active = _resolve_global("_global_disciplinary_service", _global_disciplinary_service)
-    if active is not None:
-        return active
-    cfg = get_active_odoo_config()
-    repo = OdooReadonlyRepository(
-        url=cfg.get("url"),
-        db=cfg.get("db"),
-        username=cfg.get("username"),
-        password=cfg.get("api_key") or cfg.get("password")
-    )
-    gw = OdooDisciplinaryWriteGateway(
-        url=cfg.get("url"),
-        db=cfg.get("db"),
-        username=cfg.get("username"),
-        password=cfg.get("api_key") or cfg.get("password")
-    )
-    _global_disciplinary_service = DisciplinaryService(readonly_repo=repo, write_gateway=gw)
-    _sync_global("_global_disciplinary_service", _global_disciplinary_service)
-    return _global_disciplinary_service
+def get_disciplinary_service_instance(
+    connection_id: Optional[str] = None, company_id: Optional[int] = None,
+) -> DisciplinaryService:
+    if connection_id in (None, "default") and company_id is None and current_odoo_scope() is None:
+        mocked = _resolve_service_from_mock("get_disciplinary_service_instance", get_disciplinary_service_instance)
+        if mocked is not None:
+            return mocked
+        injected = _resolve_global("_global_disciplinary_service", _global_disciplinary_service)
+        if injected is not None:
+            return injected
+    try:
+        return DisciplinaryService.for_connection(connection_id, company_id)
+    except OdooConnectionScopeError as exc:
+        raise HTTPException(403, str(exc)) from exc
 
 
 @router.get("/api/disciplinary/categories")
-def get_disciplinary_categories_endpoint() -> Dict[str, Any]:
+def get_disciplinary_categories_endpoint(request: Request, connection_id: Optional[str] = None, company_id: Optional[int] = None) -> Dict[str, Any]:
     """Returns available violation/penalty categories from discipline.category."""
-    service = get_disciplinary_service_instance()
+    verify_api_auth(request)
+    service = get_disciplinary_service_instance(connection_id, company_id)
     try:
-        cats = service.readonly_repo.get_discipline_categories()
+        cats = service.get_categories()
     except Fault as exc:
         if "discipline.category" in exc.faultString and "doesn't exist" in exc.faultString:
             raise HTTPException(409, "وحدة تصنيفات الجزاءات غير مثبّتة في قاعدة Odoo المتصلة.") from exc
@@ -591,10 +696,11 @@ def get_disciplinary_categories_endpoint() -> Dict[str, Any]:
 
 
 @router.get("/api/disciplinary/summary/{employee_id}")
-def get_disciplinary_summary_endpoint(employee_id: int, request: Request) -> Dict[str, Any]:
+def get_disciplinary_summary_endpoint(employee_id: int, request: Request, connection_id: Optional[str] = None, company_id: Optional[int] = None) -> Dict[str, Any]:
     """Returns disciplinary record summary and monthly deduction allowances."""
+    verify_api_auth(request)
     audit_log_access(f"/api/disciplinary/summary/{employee_id}", request)
-    service = get_disciplinary_service_instance()
+    service = get_disciplinary_service_instance(connection_id, company_id)
     try:
         sum_res = service.get_employee_disciplinary_summary(employee_id=employee_id)
         return {
@@ -616,10 +722,11 @@ def get_disciplinary_summary_endpoint(employee_id: int, request: Request) -> Dic
 
 
 @router.post("/api/disciplinary/dry-run")
-def dry_run_disciplinary_endpoint(payload: DisciplinaryDryRunPayload, request: Request) -> Dict[str, Any]:
+def dry_run_disciplinary_endpoint(payload: DisciplinaryDryRunPayload, request: Request, connection_id: Optional[str] = None, company_id: Optional[int] = None) -> Dict[str, Any]:
     """Validates disciplinary sanction against Saudi Labor Law Articles 70, 71, and 72."""
+    verify_api_auth(request)
     audit_log_access("/api/disciplinary/dry-run", request, payload.model_dump())
-    service = get_disciplinary_service_instance()
+    service = get_disciplinary_service_instance(connection_id, company_id)
     res = service.dry_run_disciplinary_action(
         employee_id=payload.employee_id,
         discipline_date=payload.discipline_date,
@@ -633,6 +740,7 @@ def dry_run_disciplinary_endpoint(payload: DisciplinaryDryRunPayload, request: R
         explanation=payload.explanation,
         manager_response=payload.manager_response,
         action_type_id=payload.action_type_id,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -661,20 +769,21 @@ def dry_run_disciplinary_endpoint(payload: DisciplinaryDryRunPayload, request: R
 
 
 @router.post("/api/disciplinary/apply")
-def apply_disciplinary_endpoint(payload: DisciplinaryApplyPayload, request: Request) -> Dict[str, Any]:
+def apply_disciplinary_endpoint(payload: DisciplinaryApplyPayload, request: Request, connection_id: Optional[str] = None, company_id: Optional[int] = None) -> Dict[str, Any]:
     """Applies validated disciplinary action to Odoo with approval token and written confirmation 'تأكيد'."""
     verify_write_auth(request)
     audit_log_access("/api/disciplinary/apply", request, {"token": payload.approval_token})
-    service = get_disciplinary_service_instance()
+    service = get_disciplinary_service_instance(connection_id, company_id)
     res = service.apply_disciplinary_action(
         approval_token=payload.approval_token,
         user_confirmation_text=payload.confirmation_text,
         state=payload.state,
     )
-    if not res.success:
+    if not res.success and res.action_id is None and res.execution_status != "inconclusive":
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else res.execution_status,
+        "execution_status": res.execution_status,
         "action_id": res.action_id,
         "reference": res.reference,
         "employee_id": res.employee_id,
@@ -702,6 +811,7 @@ from odoo_eos_write_gateway import OdooEOSWriteGateway
 
 
 class EOSDryRunPayload(BaseModel):
+    state: str = "confirmed"
     employee_id: int
     monthly_wage: float
     settlement_date: Optional[str] = None
@@ -735,9 +845,11 @@ def get_eos_service_instance() -> EOSService:
         return mocked
     global _global_eos_service
     active = _resolve_global("_global_eos_service", _global_eos_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_eos_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -753,7 +865,6 @@ def get_eos_service_instance() -> EOSService:
     _global_eos_service = EOSService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_eos_service", _global_eos_service)
     return _global_eos_service
-
 
 @router.get("/api/eos/reasons")
 def get_eos_reasons_endpoint() -> Dict[str, Any]:
@@ -814,6 +925,7 @@ def dry_run_eos_endpoint(payload: EOSDryRunPayload, request: Request) -> Dict[st
         unpaid_salary_days=payload.unpaid_salary_days,
         other_deductions_amount=payload.other_deductions_amount,
         explicit_is_saudi=payload.explicit_is_saudi,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -902,6 +1014,7 @@ from odoo_gr_write_gateway import OdooGRWriteGateway
 
 
 class GRDryRunPayload(BaseModel):
+    state: str = "confirmed"
     employee_id: int
     transaction: str
     amount: Optional[float] = None
@@ -930,9 +1043,11 @@ def get_gr_service_instance() -> GRService:
         return mocked
     global _global_gr_service
     active = _resolve_global("_global_gr_service", _global_gr_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_gr_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -948,7 +1063,6 @@ def get_gr_service_instance() -> GRService:
     _global_gr_service = GRService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_gr_service", _global_gr_service)
     return _global_gr_service
-
 
 @router.get("/api/gr/common-transactions")
 def get_common_gr_transactions_endpoint() -> Dict[str, Any]:
@@ -996,6 +1110,7 @@ def dry_run_gr_endpoint(payload: GRDryRunPayload, request: Request) -> Dict[str,
         transaction_date=payload.transaction_date,
         description=payload.description,
         explicit_is_saudi=payload.explicit_is_saudi,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -1068,6 +1183,7 @@ from odoo_appraisal_write_gateway import OdooAppraisalWriteGateway
 
 
 class AppraisalDryRunPayload(BaseModel):
+    state: str = "completed"
     employee_id: int
     appraisal_type: str = "annual"  # "annual" or "probation"
     year: Optional[int] = None
@@ -1098,9 +1214,11 @@ def get_appraisal_service_instance() -> AppraisalService:
         return mocked
     global _global_appraisal_service
     active = _resolve_global("_global_appraisal_service", _global_appraisal_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_appraisal_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1116,7 +1234,6 @@ def get_appraisal_service_instance() -> AppraisalService:
     _global_appraisal_service = AppraisalService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_appraisal_service", _global_appraisal_service)
     return _global_appraisal_service
-
 
 @router.get("/api/appraisals/ratings-guide")
 def get_appraisal_ratings_guide_endpoint() -> Dict[str, Any]:
@@ -1172,6 +1289,7 @@ def dry_run_appraisal_endpoint(payload: AppraisalDryRunPayload, request: Request
         evaluation_date=payload.evaluation_date,
         notes=payload.notes,
         explicit_is_saudi=payload.explicit_is_saudi,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -1248,6 +1366,7 @@ from odoo_loan_write_gateway import OdooLoanWriteGateway
 
 
 class LoanDryRunPayload(BaseModel):
+    state: str = "dep_approval"
     employee_id: int
     loan_amount: float
     term: int = 12
@@ -1275,9 +1394,11 @@ def get_loan_service_instance() -> LoanService:
         return mocked
     global _global_loan_service
     active = _resolve_global("_global_loan_service", _global_loan_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_loan_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1293,7 +1414,6 @@ def get_loan_service_instance() -> LoanService:
     _global_loan_service = LoanService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_loan_service", _global_loan_service)
     return _global_loan_service
-
 
 @router.get("/api/loans/rules")
 def get_loan_rules_endpoint() -> Dict[str, Any]:
@@ -1354,6 +1474,7 @@ def dry_run_loan_endpoint(payload: LoanDryRunPayload, request: Request) -> Dict[
         manager_id=payload.manager_id,
         explicit_is_saudi=payload.explicit_is_saudi,
         explicit_wage=payload.explicit_wage,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -1397,10 +1518,10 @@ def apply_loan_endpoint(payload: LoanApplyPayload, request: Request) -> Dict[str
         user_confirmation_text=payload.confirmation_text,
         state=payload.state,
     )
-    if not res.success:
+    if not res.success and res.state not in {"partial", "inconclusive"}:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else res.state,
         "loan_id": res.loan_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
@@ -1462,9 +1583,11 @@ def get_recruitment_service_instance() -> RecruitmentService:
         return mocked
     global _global_recruitment_service
     active = _resolve_global("_global_recruitment_service", _global_recruitment_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_recruitment_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1480,7 +1603,6 @@ def get_recruitment_service_instance() -> RecruitmentService:
     _global_recruitment_service = RecruitmentService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_recruitment_service", _global_recruitment_service)
     return _global_recruitment_service
-
 
 @router.get("/api/recruitment/jobs")
 def get_recruitment_jobs_endpoint(request: Request) -> Dict[str, Any]:
@@ -1636,10 +1758,12 @@ def apply_applicant_endpoint(payload: ApplicantApplyPayload, request: Request) -
         user_confirmation_text=payload.confirmation_text,
         stage_id=payload.stage_id,
     )
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "applicant_id": res.applicant_id,
         "candidate_name": res.candidate_name,
         "job_id": res.job_id,
@@ -1694,9 +1818,11 @@ def get_contract_service_instance() -> ContractService:
         return mocked
     global _global_contract_service
     active = _resolve_global("_global_contract_service", _global_contract_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_contract_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1712,7 +1838,6 @@ def get_contract_service_instance() -> ContractService:
     _global_contract_service = ContractService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_contract_service", _global_contract_service)
     return _global_contract_service
-
 
 @router.get("/api/contracts/types")
 def get_contract_types_endpoint(request: Request) -> Dict[str, Any]:
@@ -1826,10 +1951,12 @@ def apply_contract_endpoint(payload: ContractApplyPayload, request: Request) -> 
         approval_token=payload.approval_token,
         user_confirmation_text=payload.confirmation_text,
     )
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "contract_id": res.contract_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
@@ -1855,6 +1982,7 @@ from odoo_payroll_write_gateway import OdooPayrollWriteGateway
 
 
 class PayslipDryRunPayload(BaseModel):
+    state: str = "draft"
     employee_id: int
     date_from: Optional[str] = None
     date_to: Optional[str] = None
@@ -1892,9 +2020,11 @@ def get_payroll_service_instance() -> PayrollService:
         return mocked
     global _global_payroll_service
     active = _resolve_global("_global_payroll_service", _global_payroll_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_payroll_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -1910,7 +2040,6 @@ def get_payroll_service_instance() -> PayrollService:
     _global_payroll_service = PayrollService(readonly_repo=repo, write_gateway=gw)
     _sync_global("_global_payroll_service", _global_payroll_service)
     return _global_payroll_service
-
 
 @router.get("/api/payroll/structures")
 def get_payroll_structures_endpoint(request: Request) -> Dict[str, Any]:
@@ -1977,6 +2106,7 @@ def dry_run_payslip_endpoint(payload: PayslipDryRunPayload, request: Request) ->
         other_deductions=payload.other_deductions,
         struct_id=payload.struct_id,
         explicit_is_saudi=payload.explicit_is_saudi,
+        state=payload.state,
     )
     return {
         "status": "success" if res.is_valid else "warning",
@@ -2026,10 +2156,12 @@ def apply_payslip_endpoint(payload: PayslipApplyPayload, request: Request) -> Di
         user_confirmation_text=payload.confirmation_text,
         state=payload.state,
     )
-    if not res.success:
+    status = res.execution_status
+    if not res.success and status is None:
         raise HTTPException(status_code=400, detail=res.message_ar)
     return {
-        "status": "success",
+        "status": "success" if res.success else status,
+        "execution_status": status,
         "payslip_id": res.payslip_id,
         "employee_id": res.employee_id,
         "employee_name": res.employee_name,
@@ -2087,15 +2219,18 @@ class SaudizationSimPayload(BaseModel):
 _global_analytics_service: Optional[AnalyticsService] = None
 
 
+@_serialize_initialization
 def get_analytics_service_instance() -> AnalyticsService:
     mocked = _resolve_service_from_mock("get_analytics_service_instance", get_analytics_service_instance)
     if mocked is not None:
         return mocked
     global _global_analytics_service
     active = _resolve_global("_global_analytics_service", _global_analytics_service)
-    if active is not None:
+    scope = resolve_legacy_service_connection()
+    # Preserve explicit application/test injection while checking factory-owned caches.
+    if active is not None and (active is not _global_analytics_service or scope.matches_repository(active.readonly_repo)):
         return active
-    cfg = get_active_odoo_config()
+    cfg = scope.require_credentials()
     repo = OdooReadonlyRepository(
         url=cfg.get("url"),
         db=cfg.get("db"),
@@ -2105,7 +2240,6 @@ def get_analytics_service_instance() -> AnalyticsService:
     _global_analytics_service = AnalyticsService(readonly_repo=repo)
     _sync_global("_global_analytics_service", _global_analytics_service)
     return _global_analytics_service
-
 
 @router.get("/api/analytics/dashboard")
 def get_unified_dashboard_endpoint(request: Request) -> Dict[str, Any]:
@@ -2193,22 +2327,18 @@ def simulate_saudization_endpoint(payload: SaudizationSimPayload, request: Reque
 
 _document_lock = RLock()
 _document_services = {}
-_document_connection = None
 
 
 def _document_service(service_type, gateway_type):
     """Keep previews available for approval within the same Odoo connection."""
-    global _document_connection
-    config = get_active_odoo_config()
-    connection = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).digest()
     with _document_lock:
-        if connection != _document_connection:
-            _document_services.clear()
-            _document_connection = connection
-        if service_type not in _document_services:
-            repo = OdooReadonlyRepository()
-            gateway = gateway_type(url=repo.url, db=repo.db, username=repo.username, password=repo.api_key)
-            _document_services[service_type] = service_type(repo=repo, gateway=gateway)
+        scope = resolve_legacy_service_connection()
+        active = _document_services.get(service_type)
+        if active is not None and scope.matches_repository(active.repo):
+            return active
+        repo = OdooReadonlyRepository(**scope.require_credentials())
+        gateway = gateway_type(url=repo.url, db=repo.db, username=repo.username, password=repo.api_key)
+        _document_services[service_type] = service_type(repo=repo, gateway=gateway)
         return _document_services[service_type]
 
 
@@ -2284,8 +2414,47 @@ def post_letter_dry_run_endpoint(payload: LetterDryRunPayload, request: Request)
     return {"status": "success" if res.is_valid else "error", "dry_run": asdict(res)}
 
 
+def _apply_document_response(res: Any) -> Any:
+    """Preserve explicit failure, mismatch, inconclusive, and verified outcomes across HTTP."""
+    from dataclasses import asdict
+
+    if res.is_success:
+        return {
+            "status": "success",
+            "execution_status": res.execution_status,
+            "readback_verified": res.readback_verified,
+            "audit_logged": res.audit_logged,
+            "result": asdict(res),
+        }
+    if res.execution_status == "inconclusive":
+        return JSONResponse(
+            status_code=409,
+            content={
+                "status": "inconclusive",
+                "execution_status": "inconclusive",
+                "readback_verified": res.readback_verified,
+                "audit_logged": res.audit_logged,
+                "detail": res.message_ar,
+                "result": asdict(res),
+            },
+        )
+    if res.readback_verified is False or res.execution_status == "failed":
+        return JSONResponse(
+            status_code=400,
+            content={
+                "status": "failed",
+                "execution_status": res.execution_status,
+                "readback_verified": res.readback_verified,
+                "audit_logged": res.audit_logged,
+                "detail": res.message_ar,
+                "result": asdict(res),
+            },
+        )
+    raise HTTPException(status_code=400, detail=res.message_ar)
+
+
 @router.post("/api/letters/apply")
-def post_letter_apply_endpoint(payload: LetterApplyPayload, request: Request) -> Dict[str, Any]:
+def post_letter_apply_endpoint(payload: LetterApplyPayload, request: Request) -> Any:
     """Executes official letter issuance in Odoo requiring 'تأكيد' and valid approval token."""
     verify_write_auth(request)
     audit_log_access("/api/letters/apply", request, {"token": payload.approval_token})
@@ -2298,38 +2467,122 @@ def post_letter_apply_endpoint(payload: LetterApplyPayload, request: Request) ->
             user_confirmation_text=payload.user_confirmation_text,
             executor=payload.executor,
         )
-    from dataclasses import asdict
-    if not res.is_success:
-        raise HTTPException(status_code=400, detail=res.message_ar)
-    return {"status": "success", "result": asdict(res)}
+    return _apply_document_response(res)
+
+
+def _serve_verified_document_artifact(
+    request: Request,
+    *,
+    record_id: int,
+    id_field: str,
+    audit_log_file: str,
+    output_dir: str,
+    kind: str,
+    expected_model: Optional[str] = None,
+    download_name: Optional[str] = None,
+    missing_detail: str = "المستند غير موجود في المخرجات.",
+) -> Any:
+    """Serve document HTML/PDF only after verifying auth, actor ownership, active scope, and verified audit provenance."""
+    verify_api_auth(request)
+    owner = browser_session_owner(request)
+
+    scope = current_odoo_scope() or resolve_legacy_service_connection()
+    expected_target = scope.target_identity
+    expected_db = scope.config.get("db")
+    out_root = Path(output_dir).resolve()
+    path_field = "html_path" if kind == "html" else "pdf_path"
+
+    matched_path: Optional[Path] = None
+    log_path = Path(audit_log_file)
+    if log_path.is_file():
+        try:
+            lines = log_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            lines = []
+        for raw in reversed(lines):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict) or type(rec.get(id_field)) is not int or rec.get(id_field) != record_id:
+                continue
+            if rec.get("readback_verified") is not True or rec.get("execution_status") not in (None, "success"):
+                continue
+            if not rec.get("session_owner") or not rec.get("session_target"):
+                continue
+            if rec.get("session_owner") != owner or rec.get("session_target") != expected_target:
+                continue
+            if rec.get("connection_id") != scope.connection_id or rec.get("company_id") != scope.company_id:
+                continue
+            rec_db = rec.get("database") or rec.get("db")
+            if rec_db and expected_db and rec_db != expected_db:
+                continue
+            if expected_model and rec.get("model") and rec.get("model") != expected_model:
+                continue
+            try:
+                require_operation_owner(request, rec)
+            except HTTPException:
+                continue
+            raw_path = rec.get(path_field)
+            if not isinstance(raw_path, str) or not raw_path.strip():
+                continue
+            try:
+                candidate = Path(raw_path).resolve()
+                candidate.relative_to(out_root)
+            except (OSError, ValueError):
+                continue
+            if candidate.is_file():
+                matched_path = candidate
+                break
+
+    if matched_path is None:
+        raise HTTPException(status_code=404, detail=missing_detail)
+    if kind == "html":
+        return matched_path.read_text(encoding="utf-8")
+    return FileResponse(
+        str(matched_path),
+        media_type="application/pdf",
+        filename=download_name or matched_path.name,
+    )
 
 
 @router.get("/api/letters/{request_id}/html", response_class=HTMLResponse)
 def get_letter_html_view(request_id: int, request: Request) -> str:
     """Renders the HTML view of an issued letter."""
     audit_log_access(f"/api/letters/{request_id}/html", request)
-    from letter_service import LETTERS_OUTPUT_DIR
-    import glob
-    matches = glob.glob(os.path.join(LETTERS_OUTPUT_DIR, f"letter_{request_id}_*.html"))
-    if not matches:
-        raise HTTPException(status_code=404, detail="ملف الخطاب غير موجود في المخرجات.")
-    with open(matches[0], "r", encoding="utf-8") as f:
-        return f.read()
+    from letter_service import LETTER_AUDIT_LOG_FILE, LETTERS_OUTPUT_DIR
+
+    return _serve_verified_document_artifact(
+        request,
+        record_id=request_id,
+        id_field="approval_request_id",
+        audit_log_file=LETTER_AUDIT_LOG_FILE,
+        output_dir=LETTERS_OUTPUT_DIR,
+        kind="html",
+        expected_model="approval.request",
+        missing_detail="ملف الخطاب غير موجود في المخرجات.",
+    )
 
 
 @router.get("/api/letters/{request_id}/pdf")
 def get_letter_pdf_view(request_id: int, request: Request) -> FileResponse:
     """Downloads the official PDF of an issued letter."""
     audit_log_access(f"/api/letters/{request_id}/pdf", request)
-    from letter_service import LETTERS_OUTPUT_DIR
-    import glob
-    matches = glob.glob(os.path.join(LETTERS_OUTPUT_DIR, f"letter_{request_id}_*.pdf"))
-    if not matches:
-        raise HTTPException(status_code=404, detail="ملف PDF للخطاب غير موجود.")
-    return FileResponse(
-        matches[0],
-        media_type="application/pdf",
-        filename=f"official_letter_{request_id}.pdf",
+    from letter_service import LETTER_AUDIT_LOG_FILE, LETTERS_OUTPUT_DIR
+
+    return _serve_verified_document_artifact(
+        request,
+        record_id=request_id,
+        id_field="approval_request_id",
+        audit_log_file=LETTER_AUDIT_LOG_FILE,
+        output_dir=LETTERS_OUTPUT_DIR,
+        kind="pdf",
+        expected_model="approval.request",
+        download_name=f"official_letter_{request_id}.pdf",
+        missing_detail="ملف PDF للخطاب غير موجود.",
     )
 
 
@@ -2404,7 +2657,7 @@ def post_warning_dry_run_endpoint(payload: WarningDryRunPayload, request: Reques
 
 
 @router.post("/api/warnings/apply")
-def post_warning_apply_endpoint(payload: WarningApplyPayload, request: Request) -> Dict[str, Any]:
+def post_warning_apply_endpoint(payload: WarningApplyPayload, request: Request) -> Any:
     """Executes warning letter creation in Odoo requiring 'تأكيد' and valid approval token."""
     verify_write_auth(request)
     audit_log_access("/api/warnings/apply", request, {"token": payload.approval_token})
@@ -2417,38 +2670,45 @@ def post_warning_apply_endpoint(payload: WarningApplyPayload, request: Request) 
             user_confirmation_text=payload.user_confirmation_text,
             executor=payload.executor,
         )
-    from dataclasses import asdict
-    if not res.is_success:
-        raise HTTPException(status_code=400, detail=res.message_ar)
-    return {"status": "success", "result": asdict(res)}
+    return _apply_document_response(res)
 
 
 @router.get("/api/warnings/{letter_id}/html", response_class=HTMLResponse)
 def get_warning_html_view(letter_id: int, request: Request) -> str:
     """Renders the HTML view of an issued warning letter."""
     audit_log_access(f"/api/warnings/{letter_id}/html", request)
-    from warning_service import WARNINGS_OUTPUT_DIR
-    import glob
-    matches = glob.glob(os.path.join(WARNINGS_OUTPUT_DIR, f"warning_{letter_id}_*.html"))
-    if not matches:
-        raise HTTPException(status_code=404, detail="ملف الإنذار غير موجود في المخرجات.")
-    with open(matches[0], "r", encoding="utf-8") as f:
-        return f.read()
+    from odoo_warning_write_gateway import WARNING_LETTER_MODEL
+    from warning_service import WARNING_AUDIT_LOG_FILE, WARNINGS_OUTPUT_DIR
+
+    return _serve_verified_document_artifact(
+        request,
+        record_id=letter_id,
+        id_field="warning_letter_id",
+        audit_log_file=WARNING_AUDIT_LOG_FILE,
+        output_dir=WARNINGS_OUTPUT_DIR,
+        kind="html",
+        expected_model=WARNING_LETTER_MODEL,
+        missing_detail="ملف الإنذار غير موجود في المخرجات.",
+    )
 
 
 @router.get("/api/warnings/{letter_id}/pdf")
 def get_warning_pdf_view(letter_id: int, request: Request) -> FileResponse:
     """Downloads the official PDF of an issued warning letter."""
     audit_log_access(f"/api/warnings/{letter_id}/pdf", request)
-    from warning_service import WARNINGS_OUTPUT_DIR
-    import glob
-    matches = glob.glob(os.path.join(WARNINGS_OUTPUT_DIR, f"warning_{letter_id}_*.pdf"))
-    if not matches:
-        raise HTTPException(status_code=404, detail="ملف PDF للإنذار غير موجود.")
-    return FileResponse(
-        matches[0],
-        media_type="application/pdf",
-        filename=f"warning_letter_{letter_id}.pdf",
+    from odoo_warning_write_gateway import WARNING_LETTER_MODEL
+    from warning_service import WARNING_AUDIT_LOG_FILE, WARNINGS_OUTPUT_DIR
+
+    return _serve_verified_document_artifact(
+        request,
+        record_id=letter_id,
+        id_field="warning_letter_id",
+        audit_log_file=WARNING_AUDIT_LOG_FILE,
+        output_dir=WARNINGS_OUTPUT_DIR,
+        kind="pdf",
+        expected_model=WARNING_LETTER_MODEL,
+        download_name=f"warning_letter_{letter_id}.pdf",
+        missing_detail="ملف PDF للإنذار غير موجود.",
     )
 
 
@@ -2513,7 +2773,7 @@ def post_expense_dry_run_endpoint(payload: ExpenseDryRunPayload, request: Reques
 
 
 @router.post("/api/expenses/apply")
-def post_expense_apply_endpoint(payload: ExpenseApplyPayload, request: Request) -> Dict[str, Any]:
+def post_expense_apply_endpoint(payload: ExpenseApplyPayload, request: Request) -> Any:
     """Executes expense creation in Odoo requiring 'تأكيد' and valid approval token."""
     verify_write_auth(request)
     audit_log_access("/api/expenses/apply", request, {"token": payload.approval_token})
@@ -2524,10 +2784,7 @@ def post_expense_apply_endpoint(payload: ExpenseApplyPayload, request: Request) 
         user_confirmation_text=payload.user_confirmation_text,
         executor=payload.executor,
     )
-    from dataclasses import asdict
-    if not res.is_success:
-        raise HTTPException(status_code=400, detail=res.message_ar)
-    return {"status": "success", "result": asdict(res)}
+    return _apply_document_response(res)
 
 
 @router.get("/api/expenses/{expense_id}/html", response_class=HTMLResponse)

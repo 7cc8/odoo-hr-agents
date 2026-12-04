@@ -9,7 +9,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from odoo_config_manager import get_active_odoo_config
+from odoo_config_manager import get_active_odoo_config, resolve_odoo_connection, use_odoo_scope
 
 from bot.client import (
     TelegramBotClient,
@@ -70,6 +70,27 @@ def handle_callback_dispatch(
     if target is not None and target is not handle_callback_dispatch:
         return target(bot, chat_id, user_id, user_name, msg_id, cq_id, data)
 
+    if data.startswith(_RECORD_CALLBACK_PREFIXES) or data == "recruit:jobs_list":
+        scope = resolve_odoo_connection()
+        if data != "recruit:jobs_list":
+            data, _, fingerprint = data.rpartition(":")
+            if fingerprint != scope.target_identity[:24]:
+                bot.answer_callback_query(cq_id)
+                bot.send_message(chat_id, "انتهت صلاحية اختيار السجل. أعد فتحه في اتصال Odoo الحالي.")
+                return
+        with use_odoo_scope(scope):
+            return _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data)
+    return _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data)
+
+
+_RECORD_CALLBACK_PREFIXES = (
+    "wiz_emp:", "leave:req_for:", "leave_type:", "attend_act:", "attend:ot_for:",
+    "disc:act_for:", "eos:calc_for:", "gr:tx_for:", "appraisal:eval_for:",
+    "loan:req_for:", "recruit:for_job:", "contract:for_emp:", "payroll:for_emp:",
+)
+
+
+def _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data):
     """Central router for all callback queries."""
     if data.startswith("approve:") or data.startswith("cancel:"):
         handle_approval_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data)
@@ -114,6 +135,10 @@ def handle_callback_dispatch(
     elif data.startswith("get_tpl:"):
         tpl_key = data.split(":", 1)[1]
         handle_template_request(bot, chat_id, tpl_key, message_id=msg_id)
+    elif data == "menu:odoo_capabilities":
+        bot.answer_callback_query(cq_id)
+        show_odoo_capabilities(bot, chat_id, user_id)
+        return
     elif data == "menu:odoo_settings":
         show_odoo_settings_card(bot, chat_id, message_id=msg_id)
     elif data == "menu:show_companies":
@@ -210,7 +235,7 @@ def handle_callback_dispatch(
     elif data == "leave:law_guide":
         show_leaves_law_guide(bot, chat_id, message_id=msg_id)
     elif data == "leave:balance_prompt":
-        ACTIVE_LEAVE_WIZARDS[str(chat_id)] = {"mode": "balance", "user_id": str(user_id)}
+        ACTIVE_LEAVE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="balance", user_id=str(user_id))
         prompt_text = (
             "📊 <b>استعلام رصيد واستحقاق الموظف</b>\n"
             "────────────────────\n"
@@ -227,10 +252,10 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_LEAVE_WIZARDS[str(chat_id)] = {"mode": "request", "step": "type", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_LEAVE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="request", step="type", employee_id=emp_id, user_id=str(user_id))
             prompt_leave_type_selection(bot, chat_id, emp_id, message_id=msg_id)
         else:
-            ACTIVE_LEAVE_WIZARDS[str(chat_id)] = {"mode": "request", "step": "emp", "user_id": str(user_id)}
+            ACTIVE_LEAVE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="request", step="emp", user_id=str(user_id))
             prompt_text = (
                 "📝 <b>تقديم طلب إجازة جديد</b> 🌴\n"
                 "────────────────────\n"
@@ -241,7 +266,9 @@ def handle_callback_dispatch(
     elif data.startswith("leave_type:"):
         lt_id = int(data.split(":", 1)[1])
         wiz = ACTIVE_LEAVE_WIZARDS.get(str(chat_id))
-        if wiz and wiz.get("mode") == "request":
+        if (wiz and wiz.get("mode") == "request" and wiz.get("step") == "type"
+                and wiz.get("user_id") == str(user_id)
+                and wiz.get("odoo_target") == resolve_odoo_connection().target_identity):
             wiz["holiday_status_id"] = lt_id
             wiz["step"] = "dates"
             prompt_text = (
@@ -279,7 +306,7 @@ def handle_callback_dispatch(
     elif data == "attend:law_guide":
         show_attendance_law_guide(bot, chat_id, message_id=msg_id)
     elif data == "attend:summary_prompt":
-        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {"mode": "summary", "user_id": str(user_id)}
+        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="summary", user_id=str(user_id))
         prompt_text = (
             "📊 <b>استعلام ملخص وساعات دوام الموظف</b> ⏰\n"
             "────────────────────\n"
@@ -289,7 +316,7 @@ def handle_callback_dispatch(
         cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "attend:cancel"}]]}
         bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
     elif data == "attend:checkin_prompt":
-        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {"mode": "checkin_input", "user_id": str(user_id)}
+        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="checkin_input", user_id=str(user_id))
         prompt_text = (
             "🟢 <b>تسجيل حضور فوري (Check-In)</b>\n"
             "────────────────────\n"
@@ -298,7 +325,7 @@ def handle_callback_dispatch(
         cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "attend:cancel"}]]}
         bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
     elif data == "attend:checkout_prompt":
-        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {"mode": "checkout_input", "user_id": str(user_id)}
+        ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="checkout_input", user_id=str(user_id))
         prompt_text = (
             "🔴 <b>تسجيل انصراف فوري (Check-Out)</b>\n"
             "────────────────────\n"
@@ -314,7 +341,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {"mode": "overtime", "step": "times", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="overtime", step="times", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"⏱️ <b>تحديد تاريخ وساعات الدوام للموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -326,7 +353,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "attend:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = {"mode": "overtime", "step": "emp", "user_id": str(user_id)}
+            ACTIVE_ATTENDANCE_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="overtime", step="emp", user_id=str(user_id))
             prompt_text = (
                 "⏱️ <b>احتساب وتدقيق العمل الإضافي (Dry-Run)</b>\n"
                 "────────────────────\n"
@@ -338,6 +365,7 @@ def handle_callback_dispatch(
         emp_id = int(data.split(":", 2)[2])
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_in",
+            "odoo_target": resolve_odoo_connection().target_identity,
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -356,6 +384,7 @@ def handle_callback_dispatch(
         emp_id = int(data.split(":", 2)[2])
         PENDING_ATTENDANCE_CONFIRMATIONS[str(chat_id)] = {
             "action": "check_out",
+            "odoo_target": resolve_odoo_connection().target_identity,
             "employee_id": emp_id,
             "user_id": str(user_id),
             "user_name": user_name,
@@ -397,7 +426,7 @@ def handle_callback_dispatch(
     elif data == "disc:law_guide":
         show_disciplinary_law_guide(bot, chat_id, message_id=msg_id)
     elif data == "disc:summary_prompt":
-        ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = {"mode": "summary", "user_id": str(user_id)}
+        ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="summary", user_id=str(user_id))
         prompt_text = (
             "📊 <b>استعلام سجل مخالفات وجزاءات الموظف</b> ⚖️\n"
             "────────────────────\n"
@@ -409,12 +438,12 @@ def handle_callback_dispatch(
     elif data == "disc:action_prompt" or data.startswith("disc:act_for:"):
         emp_id = None
         if data.startswith("disc:act_for:"):
-            try:
-                emp_id = int(data.split(":", 2)[2])
-            except Exception:
-                emp_id = None
+            emp_id = int(data.split(":", 2)[2])
         if emp_id:
-            ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = {"mode": "action", "step": "details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = odoo_wizard_state(
+                mode="action", step="details", employee_id=emp_id,
+                user_id=str(user_id),
+            )
             prompt_text = (
                 f"📝 <b>بيانات الجزاء التأديبي للموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -426,7 +455,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "disc:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = {"mode": "action", "step": "emp", "user_id": str(user_id)}
+            ACTIVE_DISCIPLINARY_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="action", step="emp", user_id=str(user_id))
             prompt_text = (
                 "📝 <b>تسجيل وتدقيق جزاء تأديبي جديد (Dry-Run)</b> ⚖️\n"
                 "────────────────────\n"
@@ -467,7 +496,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_EOS_WIZARDS[str(chat_id)] = {"mode": "calc_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_EOS_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="calc_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"💼 <b>بيانات تسوية نهاية الخدمة للموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -479,7 +508,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "eos:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_EOS_WIZARDS[str(chat_id)] = {"mode": "calc_emp", "user_id": str(user_id)}
+            ACTIVE_EOS_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="calc_emp", user_id=str(user_id))
             prompt_text = (
                 "💼 <b>تسوية مكافأة نهاية الخدمة (Dry-Run)</b> ⚖️\n"
                 "────────────────────\n"
@@ -520,7 +549,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_GR_WIZARDS[str(chat_id)] = {"mode": "gr_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_GR_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="gr_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"🏛️ <b>بيانات المعاملة الحكومية للموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -535,7 +564,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "gr:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_GR_WIZARDS[str(chat_id)] = {"mode": "gr_emp", "user_id": str(user_id)}
+            ACTIVE_GR_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="gr_emp", user_id=str(user_id))
             prompt_text = (
                 "🏛️ <b>تسجيل وتدقيق معاملة حكومية جديدة (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -576,7 +605,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = {"mode": "appraisal_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="appraisal_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"🌟 <b>بيانات تقييم الموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -590,7 +619,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "appraisal:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = {"mode": "appraisal_emp", "user_id": str(user_id)}
+            ACTIVE_APPRAISAL_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="appraisal_emp", user_id=str(user_id))
             prompt_text = (
                 "🌟 <b>تسجيل وتدقيق تقييم أداء جديد (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -631,7 +660,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_LOAN_WIZARDS[str(chat_id)] = {"mode": "loan_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_LOAN_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="loan_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"💳 <b>بيانات طلب السلفة للموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -645,7 +674,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "loan:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_LOAN_WIZARDS[str(chat_id)] = {"mode": "loan_emp", "user_id": str(user_id)}
+            ACTIVE_LOAN_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="loan_emp", user_id=str(user_id))
             prompt_text = (
                 "💳 <b>تسجيل وتدقيق سلفة موظف جديدة (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -688,7 +717,7 @@ def handle_callback_dispatch(
             except Exception:
                 job_id = None
         if job_id:
-            ACTIVE_RECRUITMENT_WIZARDS[str(chat_id)] = {"mode": "recruit_details", "job_id": job_id, "user_id": str(user_id)}
+            ACTIVE_RECRUITMENT_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="recruit_details", job_id=job_id, user_id=str(user_id))
             prompt_text = (
                 f"👤 <b>بيانات المرشح للوظيفة #{job_id}:</b>\n"
                 f"────────────────────\n"
@@ -702,7 +731,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "recruit:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_RECRUITMENT_WIZARDS[str(chat_id)] = {"mode": "recruit_job", "user_id": str(user_id)}
+            ACTIVE_RECRUITMENT_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="recruit_job", user_id=str(user_id))
             prompt_text = (
                 "🎯 <b>تسجيل وتدقيق طلب توظيف جديد (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -744,7 +773,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = {"mode": "contract_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="contract_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"👤 <b>هيكلة أجر وعقد الموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -758,7 +787,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "contract:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = {"mode": "contract_emp", "user_id": str(user_id)}
+            ACTIVE_CONTRACT_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="contract_emp", user_id=str(user_id))
             prompt_text = (
                 "📜 <b>تحديث وهيكلة عقد عمل موظف (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -800,7 +829,7 @@ def handle_callback_dispatch(
             except Exception:
                 emp_id = None
         if emp_id:
-            ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = {"mode": "payroll_details", "employee_id": emp_id, "user_id": str(user_id)}
+            ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="payroll_details", employee_id=emp_id, user_id=str(user_id))
             prompt_text = (
                 f"👤 <b>احتساب مسير راتب الموظف #{emp_id}:</b>\n"
                 f"────────────────────\n"
@@ -814,7 +843,7 @@ def handle_callback_dispatch(
             cancel_kb = {"inline_keyboard": [[{"text": "❌ إلغاء", "callback_data": "payroll:cancel"}]]}
             bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
         else:
-            ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = {"mode": "payroll_emp", "user_id": str(user_id)}
+            ACTIVE_PAYROLL_WIZARDS[str(chat_id)] = odoo_wizard_state(mode="payroll_emp", user_id=str(user_id))
             prompt_text = (
                 "💵 <b>تدقيق واحتساب مسير راتب موظف (Dry-Run)</b> 🏢\n"
                 "────────────────────\n"
@@ -890,7 +919,7 @@ def handle_callback_dispatch(
         l_type = data.split(":", 2)[2]
         start_letter_wizard(bot, chat_id, user_id, l_type, message_id=msg_id)
     elif data == "letter:query_prompt":
-        ACTIVE_LETTER_WIZARDS[str(chat_id)] = {"step": "query_emp_id", "user_id": str(user_id)}
+        ACTIVE_LETTER_WIZARDS[str(chat_id)] = odoo_wizard_state(step="query_emp_id", user_id=str(user_id))
         prompt_text = (
             "🔍 <b>استعلام الخطابات الصادرة للموظف</b>\n"
             "────────────────────\n"
@@ -952,7 +981,7 @@ def handle_callback_dispatch(
         cat = data.split(":", 2)[2]
         start_expense_wizard(bot, chat_id, user_id, cat, message_id=msg_id)
     elif data == "expense:query_prompt":
-        ACTIVE_EXPENSE_WIZARDS[str(chat_id)] = {"step": "query_emp_id", "user_id": str(user_id)}
+        ACTIVE_EXPENSE_WIZARDS[str(chat_id)] = odoo_wizard_state(step="query_emp_id", user_id=str(user_id))
         prompt_text = (
             "🔍 <b>استعلام مصروفات الموظف</b>\n"
             "────────────────────\n"

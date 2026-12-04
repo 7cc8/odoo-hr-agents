@@ -940,7 +940,7 @@ class MudaqqiqAgent(BaseAgent):
         return sllr.validate_disciplinary_deduction(
             infraction_deduction_days=infraction_deduction_days,
             daily_wage=daily_wage,
-            prior_deductions_this_month_days=prior_deductions_this_month_days,
+            month_cumulative_deduction_days=prior_deductions_this_month_days,
             suspension_days=suspension_days,
         )
 

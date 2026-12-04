@@ -1,4 +1,6 @@
 # بروتوكول تجربة الـ Pilot مع مستخدم HR حقيقي
+
+> This is the historical Phase 5 pilot procedure. Use a test environment and synthetic records for current exercises. Follow the current authentication, preview, approval and scope requirements in the runtime reference. See the [runtime reference](RUNTIME_ARCHITECTURE.md).
 ## نظام أتمتة إدخال الموظفين في Odoo (المرحلة 5)
 
 > **الهدف**: اختبار استقلالية مستخدم موارد بشرية (HR) حقيقي في تعبئة القالب، وتشغيل الفحص التجريبي، وفهم التقرير، وإصدار الموافقة **دون أي شرح شفهي مسبق**، لقياس مدى وضوح الوثائق والقوالب.
@@ -17,7 +19,7 @@
 
 سلّم الموظف الرابطين التاليين فقط:
 1. **قالب إكسل الرسمي**: `samples/employee_import_template_YYYYMMDD.xlsx` (المُولد عبر `python generate_employee_template.py`).
-2. **دليل الاستخدام المبسط**: ملف [`USER_GUIDE.md`](file:///d:/mjrm0/Documents/odoo-hr-agents/USER_GUIDE.md) أو نسخه المتصفح [`docs/user_guide.html`](file:///d:/mjrm0/Documents/odoo-hr-agents/docs/user_guide.html).
+2. **دليل الاستخدام المبسط**: ملف [`USER_GUIDE.md`](../USER_GUIDE.md) أو نسخه المتصفح [`docs/user_guide.html`](user_guide.html).
 
 ---
 

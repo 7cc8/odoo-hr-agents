@@ -1,62 +1,77 @@
 @echo off
 echo ========================================
-echo   تشغيل شات سِراج LangGraph
+echo   تشغيل منظومة وكلاء Odoo HR (سِراج)
 echo ========================================
 echo.
 
-REM التحقق من وجود .venv
-if not exist ".venv" (
-    echo [خطأ] لم يتم العثور على البيئة الافتراضية .venv
-    echo يرجى تشغيل: python -m venv .venv
-    pause
-    exit /b 1
-)
-
-REM تفعيل البيئة الافتراضية
+REM [1/3] التحقق من البيئة الافتراضية وتفعيلها
+if not exist ".venv\Scripts\activate.bat" goto :missing_venv
 call .venv\Scripts\activate.bat
-
-echo [1/4] تفعيل البيئة الافتراضية... ✓
+if errorlevel 1 goto :venv_failed
+echo [1/3] تم تفعيل البيئة الافتراضية (.venv).
 echo.
 
-REM التحقق من خادم Ollama المحلي وتشغيله إن لم يكن يعمل
-echo [2/4] فحص خادم الذكاء الاصطناعي المحلي (Ollama)...
-curl -s http://127.0.0.1:11434/api/tags >nul 2>&1
-if errorlevel 1 (
-    if exist "%~dp0AI\ollama.exe" (
-        echo   - جاري بدء تشغيل Ollama المحلي في الخلفية...
-        set "OLLAMA_MODELS=%~dp0AI\models"
-        start "Ollama Local Service" /min "%~dp0AI\ollama.exe" serve
-        timeout /t 2 /nobreak >nul
-        echo   ✓ تم إطلاق خادم Ollama المحلي
-    ) else (
-        echo   [تنبيه] لم يتم العثور على AI\ollama.exe
-    )
-) else (
-    echo   ✓ خادم Ollama يعمل ومتاح مسبقاً
-)
+REM [2/3] فحص نقطة نهاية خادم Ollama وتشغيله عند الحاجة مع مهلة ورفض أخطاء HTTP
+if not defined OLLAMA_TAGS_URL set "OLLAMA_TAGS_URL=http://127.0.0.1:11434/api/tags"
+echo [2/3] فحص نقطة /api/tags لخادم الذكاء الاصطناعي المحلي (Ollama)...
+curl -sf --connect-timeout 2 --max-time 3 "%OLLAMA_TAGS_URL%" >nul 2>&1
+if errorlevel 1 goto :ollama_check_fallback
+echo   [OK] نقطة /api/tags لخادم Ollama تستجيب (HTTP 200)؛ جاهزية النموذج للاستدلال تُفحص عند الطلب الفعلي
+goto :ollama_done
+
+:ollama_check_fallback
+if not exist "%~dp0AI\ollama.exe" goto :ollama_missing
+echo   - جاري محاولة إطلاق Ollama المحلي في الخلفية...
+set "OLLAMA_MODELS=%~dp0AI\models"
+start "Ollama Local Service" /min "%~dp0AI\ollama.exe" serve
+timeout /t 2 /nobreak >nul
+curl -sf --connect-timeout 2 --max-time 3 "%OLLAMA_TAGS_URL%" >nul 2>&1
+if errorlevel 1 goto :ollama_unverified
+echo   [OK] تم التحقق من استجابة نقطة /api/tags لخادم Ollama (HTTP 200)؛ جاهزية النموذج للاستدلال تُفحص عند الطلب الفعلي
+goto :ollama_done
+
+:ollama_unverified
+echo   [تنبيه] تم إطلاق Ollama في الخلفية لكن نقطة /api/tags لم تستجب بنجاح حتى الآن
+goto :ollama_done
+
+:ollama_missing
+echo   [تنبيه] نقطة /api/tags لـ Ollama غير متاحة ولم يتم العثور على AI\ollama.exe؛ متابعة تشغيل FastAPI بدون تشغيل Ollama تلقائياً
+goto :ollama_done
+
+:ollama_done
 echo.
 
-REM تشغيل LangGraph Studio في الخلفية (Port 2024)
-echo [3/4] تشغيل LangGraph Studio...
-start "LangGraph Studio" cmd /c "langgraph dev --port 2024"
-timeout /t 3 /nobreak >nul
-echo ✓ LangGraph Studio يعمل على http://localhost:2024
-echo.
-
-REM تشغيل FastAPI Web Service (Port 8000)
-echo [4/4] تشغيل واجهة الشات...
-echo ✓ الشات متاح على http://localhost:8000
+REM [3/3] تشغيل خادم FastAPI بعامل Uvicorn واحد
+echo [3/3] جاري تشغيل خادم FastAPI على http://localhost:8000 بعامل واحد (--workers 1)...
 echo.
 echo ========================================
-echo   الخدمات تعمل الآن:
-echo   - LangGraph Studio: http://localhost:2024
-echo   - شات الويب: http://localhost:8000
+echo   إعدادات التشغيل:
+echo   - الواجهة والخادم: http://localhost:8000 (مركز العمليات: /dashboard)
+echo   - النموذج التشغيلي: Vanilla Agentic AI (Uvicorn --workers 1)
 echo ========================================
 echo.
-echo اضغط Ctrl+C لإيقاف الخدمات
+echo اضغط Ctrl+C لإيقاف خادم FastAPI (أي نافذة Ollama منفصلة في الخلفية تستمر حتى إغلاقها يدوياً).
 echo.
 
-REM تشغيل FastAPI
-python -m uvicorn web_service:app --host 0.0.0.0 --port 8000 --reload
-
+python -m uvicorn web_service:app --host 0.0.0.0 --port 8000 --reload --workers 1
+set "UVICORN_EXIT=%errorlevel%"
+if not "%UVICORN_EXIT%"=="0" goto :uvicorn_failed
 pause
+exit /b 0
+
+:uvicorn_failed
+echo.
+echo [خطأ] توقف خادم FastAPI برمز خروج %UVICORN_EXIT%
+pause
+exit /b %UVICORN_EXIT%
+
+:missing_venv
+echo [خطأ] لم يتم العثور على البيئة الافتراضية .venv
+echo يرجى تشغيل: python -m venv .venv
+pause
+exit /b 1
+
+:venv_failed
+echo [خطأ] فشل تفعيل البيئة الافتراضية .venv
+pause
+exit /b 1

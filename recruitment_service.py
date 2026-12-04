@@ -13,6 +13,9 @@
 
 from __future__ import annotations
 
+from odoo_write_gateway import odoo_effect_message, write_and_verify_odoo_effect
+from execution_control import execution_scope
+
 import os
 import json
 import uuid
@@ -20,7 +23,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, date, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from odoo_readonly_repository import OdooReadonlyRepository
+from odoo_readonly_repository import (
+    OdooReadonlyRepository, approval_binding, take_connection_approval,
+)
 from odoo_recruitment_write_gateway import OdooRecruitmentWriteGateway
 
 
@@ -130,9 +135,10 @@ class ApplicantExecutionResult:
     is_saudi: bool
     total_salary: float
     approval_status: str
-    readback_verified: bool
+    readback_verified: bool | None
     message_ar: str
     audit_logged: bool
+    execution_status: str | None = None
 
 
 def is_job_restricted_to_saudis(job_title: str) -> bool:
@@ -345,6 +351,7 @@ class RecruitmentService:
 
         if is_valid:
             self._pending_approvals[token] = {
+                **approval_binding(self.readonly_repo),
                 "candidate_name": clean_name,
                 "job_id": job_id,
                 "job_title": job_title,
@@ -392,6 +399,7 @@ class RecruitmentService:
             can_proceed=is_valid,
         )
 
+    @execution_scope()
     def apply_applicant(
         self,
         approval_token: str,
@@ -431,7 +439,7 @@ class RecruitmentService:
                 audit_logged=False,
             )
 
-        pending = self._pending_approvals.pop(approval_token, None)
+        pending = take_connection_approval(self._pending_approvals, approval_token, self.readonly_repo)
         if not pending:
             return ApplicantExecutionResult(
                 success=False,
@@ -451,8 +459,29 @@ class RecruitmentService:
         j_id = pending["job_id"]
         is_saudi = pending["is_saudi"]
 
-        try:
-            created_id = self.write_gateway.create_applicant(
+        expected = {
+            "partner_name": c_name.strip(), "job_id": j_id, "is_saudi": is_saudi,
+            "salary_expected": float(pending.get("salary_expected", 0.0)),
+            "salary_proposed": float(pending.get("salary_proposed", 0.0)),
+            "housing_allowance": float(pending.get("housing_allowance", 0.0)),
+            "transportation_allowance": float(pending.get("transportation_allowance", 0.0)),
+            "approval_status": "draft",
+        }
+        for source, odoo_field in (("email", "email_from"), ("phone", "partner_phone"),
+                              ("id_number", "id_number"), ("passport_number", "passport_number")):
+            if pending.get(source):
+                expected[odoo_field] = pending[source].strip()
+        if stage_id:
+            expected["stage_id"] = stage_id
+        if pending.get("availability"):
+            expected["availability"] = pending["availability"]
+        contract_status = pending.get("contract_status", "single")
+        duration = pending.get("duration_of_contract", 1)
+        expected["contract_status"] = contract_status if contract_status in ("single", "family") else "single"
+        expected["duration_of_contract"] = int(duration) if duration > 0 else 1
+
+        created_id, evidence, stored = write_and_verify_odoo_effect(
+            lambda: self.write_gateway.create_applicant(
                 partner_name=c_name,
                 job_id=j_id,
                 is_saudi=is_saudi,
@@ -469,58 +498,44 @@ class RecruitmentService:
                 duration_of_contract=pending.get("duration_of_contract", 1),
                 availability=pending.get("availability"),
                 applicant_notes=pending.get("applicant_notes"),
-            )
+            ),
+            self.write_gateway.read_applicant, expected,
+        )
 
-            # التحقق المستقل بعد الكتابة (Readback Verification)
-            read_back = self.write_gateway.read_applicant(created_id)
-            readback_ok = bool(read_back and read_back.get("id") == created_id)
+        audit_entry = {
+            "event": "applicant_created",
+            "applicant_id": created_id,
+            "job_id": j_id,
+            "job_title": pending.get("job_title"),
+            "is_saudi": is_saudi,
+            **evidence,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+        audit_logged = self._write_audit_log(audit_entry)
 
-            audit_entry = {
-                "event": "applicant_created",
-                "applicant_id": created_id,
-                "candidate_name": c_name,
-                "job_id": j_id,
-                "job_title": pending.get("job_title"),
-                "is_saudi": is_saudi,
-                "total_salary": pending.get("total_salary"),
-                "readback_verified": readback_ok,
-                "approval_token": approval_token,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-            self._write_audit_log(audit_entry)
+        return ApplicantExecutionResult(
+            success=evidence["readback_verified"] is True,
+            applicant_id=created_id,
+            candidate_name=c_name,
+            job_id=j_id,
+            job_title=pending.get("job_title", ""),
+            is_saudi=is_saudi,
+            total_salary=pending.get("total_salary", 0.0),
+            approval_status=stored.get("approval_status") or "unknown",
+            readback_verified=evidence["readback_verified"],
+            execution_status=evidence["execution_status"],
+            message_ar=odoo_effect_message(evidence, f"تم تسجيل المرشح '{c_name}' بنجاح في Odoo برقم السجل #{created_id}."),
+            audit_logged=audit_logged,
+        )
 
-            return ApplicantExecutionResult(
-                success=True,
-                applicant_id=created_id,
-                candidate_name=c_name,
-                job_id=j_id,
-                job_title=pending.get("job_title", ""),
-                is_saudi=is_saudi,
-                total_salary=pending.get("total_salary", 0.0),
-                approval_status="draft",
-                readback_verified=readback_ok,
-                message_ar=f"تم تسجيل المرشح '{c_name}' بنجاح في Odoo برقم السجل #{created_id}.",
-                audit_logged=True,
-            )
-        except Exception as exc:
-            return ApplicantExecutionResult(
-                success=False,
-                applicant_id=None,
-                candidate_name=c_name,
-                job_id=j_id,
-                job_title=pending.get("job_title", ""),
-                is_saudi=is_saudi,
-                total_salary=pending.get("total_salary", 0.0),
-                approval_status="draft",
-                readback_verified=False,
-                message_ar=f"فشل إنشاء طلب التوظيف في Odoo: {exc}",
-                audit_logged=False,
-            )
-
-    def _write_audit_log(self, entry: Dict[str, Any]) -> None:
+    def _write_audit_log(self, entry: Dict[str, Any]) -> bool:
         try:
             os.makedirs(os.path.dirname(self.audit_log_path), exist_ok=True)
             with open(self.audit_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                from agent_events_service import mask_audit_secrets, scoped_specialist_audit_metadata
+
+                entry = {**entry, **scoped_specialist_audit_metadata(self.readonly_repo)}
+                f.write(json.dumps(mask_audit_secrets(entry), ensure_ascii=False) + "\n")
+            return True
         except Exception:
-            pass
+            return False

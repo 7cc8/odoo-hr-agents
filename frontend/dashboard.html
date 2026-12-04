@@ -17,7 +17,7 @@
     href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"
     rel="stylesheet" />
     <!-- Modular Deconstructed Frontend Stylesheet -->
-  <link rel="stylesheet" href="/frontend/css/dashboard.css?v=20261127_9" />
+  <link rel="stylesheet" href="/frontend/css/dashboard.css?v=20261127_10" />
   <link rel="stylesheet"
     href="https://fonts.googleapis.com/css2?family=Geologica:wght,CRSV,SHRP@200..500,0,0..100&display=swap">
   <style>
@@ -1019,7 +1019,7 @@
           </div>
 
           <!-- Drag and Drop Box -->
-          <input type="file" id="dedicatedFileInput" accept=".xlsx" hidden
+          <input type="file" id="dedicatedFileInput" accept=".xlsx" data-max-bytes="__XLSX_MAX_FILE_BYTES__" hidden
             onchange="handleDedicatedFileSelect(this)" />
           <button type="button" id="dedicatedDropZone" class="dropzone-box"
             onclick="document.getElementById('dedicatedFileInput').click()">
@@ -1806,6 +1806,36 @@
           </div>
         </div>
 
+        <section class="panel-card settings-card capability-panel" id="capabilities-panel" aria-labelledby="capabilities-title">
+          <div class="settings-card-header capability-heading">
+            <div>
+              <h2 id="capabilities-title">قدرات القراءة في Odoo</h2>
+              <p class="settings-help">أدوات القراءة والخرائط المثبتة للمنشأة المختارة.</p>
+            </div>
+            <button id="capabilities-refresh" class="btn btn-sm btn-secondary" type="button">فحص القدرات</button>
+          </div>
+          <p id="capabilities-status" class="settings-help capability-message" role="status">افحص الاتصال لعرض القدرات المتاحة.</p>
+          <ul id="capabilities-list" class="capability-list" hidden></ul>
+          <details class="capability-proposal" id="capabilities-proposal">
+            <summary>فحص خريطة مقترحة</summary>
+            <p class="settings-help">يُظهر الفحص الدليل اللازم للمراجعة. الاعتماد والنشر متاحان فقط عبر سجل النشر المحمي.</p>
+            <form id="capabilities-proposal-form" class="capability-form">
+              <label>النموذج المخصص<input name="model" class="settings-input" dir="ltr" required
+                maxlength="64" pattern="x_[a-z][a-z0-9_]{0,61}" placeholder="x_…"></label>
+              <label>حقل الاسم<select name="label_field" class="settings-select" dir="ltr">
+                <option value="name">name</option><option value="x_name">x_name</option>
+                <option value="x_studio_name">x_studio_name</option>
+              </select></label>
+              <button class="btn btn-sm btn-secondary" type="submit">فحص المخطط</button>
+            </form>
+            <p class="settings-help capability-message" id="capabilities-proposal-status" role="status"></p>
+            <details id="capabilities-evidence" hidden>
+              <summary>دليل المراجعة</summary>
+              <pre id="capabilities-evidence-text" dir="ltr"></pre>
+            </details>
+          </details>
+        </section>
+
         <!-- 2. AI ENGINE & PROVIDERS SETTINGS -->
         <div class="panel-card settings-card">
           <div class="settings-card-header">
@@ -2576,7 +2606,8 @@
     <!-- ==================== FRONTEND APPLICATION ENGINE ==================== -->
   <div id="dashboardNotice" role="status" aria-live="polite"></div>
   <script src="/frontend/js/moxen-despliegue.js?v=20261127_2"></script>
-  <script src="/frontend/js/dashboard.js?v=20261127_6"></script>
-  <script src="/frontend/js/hr-services.js?v=20261127_4"></script>
+  <script src="/frontend/js/dashboard.js?v=20261129_2"></script>
+  <script src="/frontend/js/hr-services.js?v=20261129_2"></script>
+  <script src="/frontend/js/odoo-capabilities.js?v=1"></script>
 </body>
 </html>

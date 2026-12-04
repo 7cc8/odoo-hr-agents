@@ -9,7 +9,7 @@ import json
 import sys
 from pathlib import Path
 
-from approval_schema import new_approval_timestamps
+from approval_schema import approval_report_hash, new_approval_timestamps
 
 
 def main(argv=None):
@@ -46,6 +46,7 @@ def main(argv=None):
     approval = {
         "run_id": report["header"]["run_id"],
         "source_hash": report["header"]["source_hash"],
+        "report_hash": approval_report_hash(report),
         "source_file_name": Path(args.input).name,
         "approved_by": args.approved_by,
         **new_approval_timestamps(),

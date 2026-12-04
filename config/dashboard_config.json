@@ -157,7 +157,6 @@
   },
   "api": {
     "base_url": "http://localhost:8000",
-    "langgraph_url": "http://localhost:2024",
     "timeout_seconds": 300,
     "retry_attempts": 3
   },

@@ -1,14 +1,18 @@
+import hashlib
 import json
-from approval_schema import new_approval_timestamps
+from approval_schema import approval_report_hash, new_approval_timestamps
 import tempfile
 import unittest
 from pathlib import Path
 
 import writer
+from odoo_config_manager import OdooExecutionScope
 from odoo_write_gateway import EnvironmentGuardError
 
 RUN_ID = "run123"
-SOURCE_HASH = "b" * 64
+SOURCE_HASH = hashlib.sha256(b"placeholder").hexdigest()
+DESTINATION = {"url": "https://example.test", "db": "test_db", "username": "test-user"}
+IDENTITY = OdooExecutionScope("default", DESTINATION).identity
 IDS = {"company_id": 15, "department_id": 8, "job_id": 22}
 
 
@@ -34,13 +38,15 @@ def parsed_row(number, row_hash, email="a@example.test", name="Ahmed"):
 
 
 class FakeRepository:
+    approval_connection_identity = IDENTITY
+
     def __init__(self, fail_snapshot_count=0, exc=None):
         self.fail_snapshot_count = fail_snapshot_count
         self.snapshot_calls = 0
         self.exc = exc or RuntimeError("snapshot network dropped")
 
     def get_session_info(self):
-        return {"odoo_url": "https://example.test", "odoo_db": "test_db"}
+        return {"odoo_url": DESTINATION["url"], "odoo_db": DESTINATION["db"], "uid": 1}
 
     def get_live_reference_snapshot(self):
         self.snapshot_calls += 1
@@ -66,6 +72,7 @@ class FakeGateway:
             "odoo_url": "https://example.test",
             "odoo_db": "test_db",
             "uid": 1,
+            "login": DESTINATION["username"],
             "server_version": "19.0-test",
         }
 
@@ -87,6 +94,7 @@ class FakeGateway:
         self.read_contexts.append(context)
         values = self.create_calls[employee_id - 901]
         return {
+            "id": employee_id,
             "name": values["name"],
             "work_email": values["work_email"],
             "company_id": [values["company_id"], "Company"],
@@ -129,7 +137,9 @@ class WriterTests(unittest.TestCase):
         self.report_path.write_text(
             json.dumps(
                 {
-                    "header": {"run_id": RUN_ID, "source_hash": SOURCE_HASH},
+                    "header": {"run_id": RUN_ID, "source_hash": SOURCE_HASH, "target_company_id": 15,
+                               "odoo_connection_identity": IDENTITY, "uid": 1,
+                               "odoo_url": DESTINATION["url"], "odoo_db": DESTINATION["db"]},
                     "rows": [
                         {
                             "excel_row_number": number,
@@ -148,6 +158,7 @@ class WriterTests(unittest.TestCase):
                 {
                     "run_id": RUN_ID,
                     "source_hash": SOURCE_HASH,
+                    "report_hash": approval_report_hash(json.loads(self.report_path.read_text(encoding="utf-8"))),
                     "source_file_name": self.input_path.name,
                     "approved_by": "test-user",
                     **new_approval_timestamps(),
@@ -337,7 +348,9 @@ class WriterTests(unittest.TestCase):
         self.report_path.write_text(
             json.dumps(
                 {
-                    "header": {"run_id": RUN_ID, "source_hash": SOURCE_HASH},
+                    "header": {"run_id": RUN_ID, "source_hash": SOURCE_HASH, "target_company_id": 15,
+                               "odoo_connection_identity": IDENTITY, "uid": 1,
+                               "odoo_url": DESTINATION["url"], "odoo_db": DESTINATION["db"]},
                     "rows": [
                         {
                             "excel_row_number": 2,
@@ -350,6 +363,9 @@ class WriterTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        approval = json.loads(self.approval_path.read_text(encoding="utf-8"))
+        approval["report_hash"] = approval_report_hash(json.loads(self.report_path.read_text(encoding="utf-8")))
+        self.approval_path.write_text(json.dumps(approval), encoding="utf-8")
         result = self.run_writer(
             [parsed_row(2, h("a"))],
             validator=FakeValidator(ids=diff_ids),
@@ -504,4 +520,4 @@ class WriterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
+

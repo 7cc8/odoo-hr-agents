@@ -12,10 +12,11 @@ Simulates the complete, continuous HR journey:
 """
 
 import os
-import time
+from contextlib import ExitStack
+from hashlib import sha256
+from uuid import uuid4
 import pytest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
 import openpyxl
 from starlette.testclient import TestClient
 
@@ -26,7 +27,6 @@ from agents.seraj_meta_agent import SerajMetaAgent
 from seraj_llm_service import SerajLLMService
 
 
-client = TestClient(app)
 AUTH_HEADERS = {"X-API-Key": "test-secret"}
 
 
@@ -42,13 +42,73 @@ def setup_env_and_tools():
         os.environ.pop("WRITE_API_TOKEN", None)
 
 
-def test_complete_hr_lifecycle_e2e(tmp_path):
-    chat_id = f"e2e_session_{int(time.time())}"
-    session_mgr = SerajSessionManager.get_instance()
-    session = session_mgr.get_session(chat_id)
-    seraj = SerajLLMService()
+def test_complete_hr_lifecycle_e2e(tmp_path, monkeypatch, excel_upload_repository, offline_cockpit_odoo):
+    from api.common import _SESSION_COOKIE
+    from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
+    from seraj_session_manager import use_session_owner
 
-    try:
+    client = TestClient(app, headers=AUTH_HEADERS)
+    chat_id = f"e2e_session_{uuid4().hex}"
+    session_mgr = SerajSessionManager.get_instance()
+    seraj = SerajLLMService()
+    rpc = offline_cockpit_odoo
+    rpc.models["hr.department"] = {
+        field: rpc.models["hr.employee"][field]
+        for field in ("id", "name", "company_id")
+    }
+    rpc.models["hr.employee"]["wage"] = {"type": "monetary", "readonly": False, "required": False, "store": True}
+    records = {"hr.employee": {
+        999: {"id": 999, "name": "سجل تجريبي للحذف", "company_id": [15, "Fixture"], "active": False},
+    }, "hr.department": {}}
+    underlying_rpc = rpc.execute_kw
+    next_id = iter(range(500, 510))
+
+    def execute(db, uid, password, model, method, args, options):
+        if model not in records or method not in {"create", "write", "unlink", "read", "search_read"}:
+            return underlying_rpc(db, uid, password, model, method, args, options)
+        assert db == "fixture" and uid == 21
+        rpc.calls.append((db, method, model, uid, options))
+        rows = records[model]
+        if method == "create":
+            index = next(next_id)
+            rows[index] = {"id": index, "company_id": [15, "Fixture"], "active": True, **args[0]}
+            return index
+        if method in {"write", "unlink", "read"}:
+            index = args[0][0]
+            if method == "write":
+                rows[index].update(args[1])
+                return True
+            if method == "unlink":
+                del rows[index]
+                return True
+            return [rows[index].copy()] if index in rows else []
+        filters = [term for term in args[0] if isinstance(term, (list, tuple)) and len(term) == 3]
+
+        def matches(row):
+            for field, operator, expected in filters:
+                value = row.get(field)
+                if field == "company_id" and isinstance(value, list):
+                    value = value[0]
+                if operator == "=" and value != expected:
+                    return False
+                if operator == "in" and value not in expected:
+                    return False
+                if operator == "ilike" and str(expected).casefold() not in str(value).casefold():
+                    return False
+            return True
+
+        return [row.copy() for row in rows.values() if matches(row)]
+
+    monkeypatch.setattr(rpc, "execute_kw", execute)
+    monkeypatch.setattr("katib_service.ALLOWED_TEST_DBS", {"fixture"})
+    monkeypatch.setattr("odoo_write_gateway.ALLOWED_WRITE_DBS", {"fixture"})
+    monkeypatch.setattr("odoo_delete_gateway.ALLOWED_TEST_DBS", {"fixture"})
+    monkeypatch.setattr("api.routers.audit._get_readonly_repo_cls", lambda: lambda **_: excel_upload_repository)
+    monkeypatch.setattr("approval_plan_schema.PLANS_DIR", tmp_path / "plans")
+    monkeypatch.setattr("llm_config_manager.check_local_health", lambda *a, **kw: {"available": True})
+    monkeypatch.setattr(SerajLLMService, "_call_llm", lambda *a, **kw: {"role": "assistant", "content": "مرحباً"})
+
+    with ExitStack() as contexts:
 
         # =========================================================================
         # المرحلة 1: توليد ملف إكسل ماستر متعدد الأوراق، ورفعه وفحصه عبر /dry-run
@@ -164,6 +224,17 @@ def test_complete_hr_lifecycle_e2e(tmp_path):
         # =========================================================================
         # المرحلة 3: الإضافة والتعديل عبر شات سراج (شات قمرة القيادة)
         # =========================================================================
+        opener = client.post("/api/seraj/chat", json={
+            "message": "مرحباً", "chat_id": chat_id, "company_id": 15,
+        })
+        assert opener.status_code == 200, opener.text
+        browser_owner = "web:" + sha256(client.cookies[_SESSION_COOKIE].encode()).hexdigest()
+        contexts.enter_context(use_session_owner(browser_owner))
+        scope = resolve_odoo_connection()
+        from dataclasses import replace
+        contexts.enter_context(use_odoo_scope(replace(scope, company_id=15)))
+        session = session_mgr.get_session(chat_id)
+
         # أ) إنشاء قسم جديد
         res_dept = seraj.chat_turn("أضف قسماً جديداً باسم الذكاء الاصطناعي", chat_id=chat_id)
         assert "تحضير عملية إنشاء قسم جديد" in res_dept or "خطة الاعتماد" in res_dept
@@ -172,9 +243,9 @@ def test_complete_hr_lifecycle_e2e(tmp_path):
         assert session.pending_action["model"] == "hr.department"
 
         # تأكيد إنشاء القسم
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "create", "record_id": 301})
         res_confirm_dept = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تم إنشاء سجل قسم بنجاح" in res_confirm_dept or "تم إنشاء" in res_confirm_dept
+        assert "تم إنشاء القسم بنجاح" in res_confirm_dept, res_confirm_dept
+        assert {record["name"] for record in records["hr.department"].values()} == {"الذكاء الاصطناعي"}
 
         # ب) إضافة موظف جديد
         session.pending_action = None
@@ -184,43 +255,40 @@ def test_complete_hr_lifecycle_e2e(tmp_path):
         assert session.pending_action["action_type"] == "create"
 
         # تأكيد إضافة الموظف
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "create", "employee_id": 555})
         res_confirm_emp = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تم إنشاء الموظف بنجاح" in res_confirm_emp or "تم إنشاء" in res_confirm_emp
+        assert "تم إنشاء الموظف بنجاح" in res_confirm_emp, res_confirm_emp
+        employee_id = next(i for i, row in records["hr.employee"].items() if row["name"] == "تركي السبيعي")
 
         # ج) تعديل راتب الموظف
-        seraj.fahas.search_records = MagicMock(return_value={
-            "records": [{"id": 555, "name": "تركي السبيعي", "company_id": [eff_comp_id, "شركة أفق المستقبل"], "wage": 12000.0}]
-        })
         session.pending_action = None
-        res_wage = seraj.chat_turn("عدل راتب تركي السبيعي إلى 16000", chat_id=chat_id)
+        res_wage = seraj.chat_turn("تعديل راتب تركي السبيعي إلى 16000", chat_id=chat_id)
         assert "تحضير عملية تعديل" in res_wage or "في انتظار الاعتماد" in res_wage
         assert session.pending_action is not None
         assert session.pending_action["action_type"] == "update"
         assert session.pending_action["values"]["wage"] == 16000.0
 
         # تأكيد تعديل الراتب
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "update", "record_id": 555})
         res_confirm_wage = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تم تنفيذ وتأكيد العملية بنجاح" in res_confirm_wage
+        assert "تم تنفيذ وتأكيد العملية بنجاح" in res_confirm_wage, res_confirm_wage
+        assert records["hr.employee"][employee_id]["wage"] == 16000.0
 
         # =========================================================================
         # المرحلة 4: العمليات اليومية وحسابات الرواتب عبر الشات (أدوات مدقق)
         # =========================================================================
         # أ) استحقاق الإجازة السنوية م/109
         res_leave = seraj.chat_turn("احسب استحقاق الإجازة السنوية لخدمة 6 سنوات", chat_id=chat_id)
-        assert "استحقاق الإجازة السنوية" in res_leave
-        assert "30 يوماً" in res_leave
+        assert "الاستحقاق السنوي" in res_leave
+        assert "30 يومًا" in res_leave and "المادة 109" in res_leave
 
         # ب) حساب أجر العمل الإضافي م/107
         res_ot = seraj.chat_turn("احسب ساعات العمل الإضافي لراتب 12000 و 8 ساعات عمل إضافي", chat_id=chat_id)
         assert "أجر العمل الإضافي" in res_ot
-        assert "المادة 107" in res_ot
+        assert "المادة 107" in res_ot and "600.00" in res_ot
 
         # ج) حساب اشتراكات التأمينات الاجتماعية GOSI وساند
-        res_gosi = seraj.chat_turn("احسب التأمينات الاجتماعية لراتب أساسي 12000 وبدل سكن 3000 لموظف سعودي", chat_id=chat_id)
-        assert "التأمينات الاجتماعية" in res_gosi
-        assert "ساند" in res_gosi
+        res_gosi = seraj.chat_turn("احسب التأمينات الاجتماعية من الراتب الأساسي 12000 وبدل السكن 3000 لموظف سعودي", chat_id=chat_id)
+        assert "حصة الموظف **1,462.50 ر.س**" in res_gosi
+        assert "حصة المنشأة **1,762.50 ر.س**" in res_gosi
 
         # د) فحص حد استقطاع السلفة م/92 عبر ToolRegistry
         reg = ToolRegistry.get_instance()
@@ -233,56 +301,43 @@ def test_complete_hr_lifecycle_e2e(tmp_path):
         # =========================================================================
         # أ) احتساب مكافأة نهاية الخدمة م/84-85
         res_eos = seraj.chat_turn("احسب مكافأة نهاية الخدمة لراتب 15000 وخدمة 7 سنوات بدون استقالة", chat_id=chat_id)
-        assert "مكافأة نهاية الخدمة" in res_eos
-        assert "المادة 84" in res_eos
+        assert "المادة 84" in res_eos and "67,500.00" in res_eos
 
         # ب) أرشفة الموظف
         session.pending_action = None
-        seraj.fahas.search_records = MagicMock(return_value={
-            "records": [{"id": 555, "name": "تركي السبيعي", "company_id": [eff_comp_id, "شركة أفق المستقبل"], "active": True}]
-        })
         res_arch = seraj.chat_turn("أرشفة تركي السبيعي", chat_id=chat_id)
         assert "خطة الأرشفة" in res_arch or "في انتظار الاعتماد" in res_arch
         assert session.pending_action is not None
         assert session.pending_action["action_type"] == "archive"
 
         # تأكيد الأرشفة
-        seraj.fahas.verify_record_status = MagicMock(return_value={"verified": True, "state": "archived"})
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "archive", "record_id": 555})
         res_confirm_arch = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تمت الأرشفة بنجاح" in res_confirm_arch
+        assert "تمت الأرشفة بنجاح" in res_confirm_arch, res_confirm_arch
+        assert records["hr.employee"][employee_id]["active"] is False
 
         # ج) استعادة الموظف من الأرشيف (Unarchive)
         session.pending_action = None
-        seraj.fahas.search_records = MagicMock(return_value={
-            "records": [{"id": 555, "name": "تركي السبيعي", "company_id": [eff_comp_id, "شركة أفق المستقبل"], "active": False}]
-        })
         res_unarch = seraj.chat_turn("استرجع تركي السبيعي", chat_id=chat_id)
         assert "خطة الاسترجاع من الأرشيف" in res_unarch
         assert session.pending_action is not None
         assert session.pending_action["action_type"] == "unarchive"
 
         # تأكيد الاسترجاع
-        seraj.fahas.verify_record_status = MagicMock(return_value={"verified": True, "state": "active"})
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "unarchive", "record_id": 555})
         res_confirm_unarch = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تم استرجاع السجل من الأرشيف بنجاح" in res_confirm_unarch
+        assert "تم استرجاع السجل من الأرشيف بنجاح" in res_confirm_unarch, res_confirm_unarch
+        assert records["hr.employee"][employee_id]["active"] is True
 
         # د) حذف نهائي محكوم لسجل تجريبي
         session.pending_action = None
-        seraj.fahas.search_records = MagicMock(return_value={
-            "records": [{"id": 999, "name": "سجل تجريبي للحذف", "company_id": [eff_comp_id, "شركة أفق المستقبل"], "active": False}]
-        })
         res_del = seraj.chat_turn("حذف نهائي سجل تجريبي للحذف", chat_id=chat_id)
         assert "خطة الحذف النهائي" in res_del or "في انتظار الاعتماد" in res_del
         assert session.pending_action is not None
         assert session.pending_action["action_type"] == "delete"
 
         # تأكيد الحذف
-        seraj.fahas.verify_record_status = MagicMock(return_value={"verified": True, "state": "deleted"})
-        seraj.katib.execute_approved_action = MagicMock(return_value={"ok": True, "action": "delete", "record_id": 999})
         res_confirm_del = seraj.chat_turn("تأكيد", chat_id=chat_id)
-        assert "تم الحذف النهائي للسجل بنجاح عبر «كاتب»" in res_confirm_del
+        assert "تم الحذف النهائي للسجل بنجاح عبر «كاتب»" in res_confirm_del, res_confirm_del
+        assert 999 not in records["hr.employee"]
 
         # =========================================================================
         # المرحلة 6: التدقيق الجنائي واسترجاع الجلسة عبر API
@@ -303,9 +358,3 @@ def test_complete_hr_lifecycle_e2e(tmp_path):
         sess_obj = detail_data["session"]
         assert sess_obj["chat_id"] == chat_id
         assert len(sess_obj["history"]) >= 8
-    finally:
-        seraj.fahas.__dict__.pop("search_records", None)
-        seraj.fahas.__dict__.pop("verify_record_status", None)
-        seraj.katib.__dict__.pop("execute_approved_action", None)
-
-

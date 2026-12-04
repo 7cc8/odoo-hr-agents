@@ -196,6 +196,12 @@ def test_apply_letter_rejection_invalid_token(mock_repo, mock_gateway):
 
 
 def test_apply_letter_success_with_readback_and_html(mock_repo, mock_gateway):
+    mock_gateway.read_letter_request.return_value = {
+        **mock_gateway.read_letter_request.return_value,
+        "to": "بنك الإنماء",
+        "purpose": "فتح حساب راتب",
+        "chamber_of_commerce_stamp": True,
+    }
     service = LetterService(repo=mock_repo, gateway=mock_gateway)
     dry_run = service.dry_run_letter(
         employee_id=101,

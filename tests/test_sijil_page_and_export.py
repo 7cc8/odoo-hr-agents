@@ -15,12 +15,16 @@ class TestSijilPageAndExport(unittest.TestCase):
     def setUpClass(cls):
         import os, json
         os.environ["WRITE_API_TOKEN"] = "unit-test-write-token"
-        cls.client = TestClient(app)
+        cls.client = TestClient(app, headers={"X-API-Key": "unit-test-write-token"})
         cls.service = SijilAuditService()
+        from tests.conftest import signed_audit_fixture
+
+        _, binding, _ = signed_audit_fixture(cls.client)
 
         # Seed test audit record in isolated logs_dir
         del_log = cls.service.logs_dir / "deletion_audit_log.jsonl"
         del_entry = {
+            **binding,
             "timestamp": "2026-10-01T12:00:00Z",
             "operation_id": "op_test_7afe",
             "plan_id": "7afe1140644c",
@@ -154,7 +158,7 @@ class TestSijilPageAndExport(unittest.TestCase):
     def test_recent_operations_endpoint(self):
         """Test recent operations list endpoint enforces authentication and serves data when authenticated."""
         # Unauthenticated request -> must be rejected with 401
-        unauth_res = self.client.get("/api/sijil/recent?limit=5")
+        unauth_res = TestClient(app).get("/api/sijil/recent?limit=5")
         self.assertEqual(unauth_res.status_code, 401)
         self.assertIn("غير مصرّح", unauth_res.json().get("detail", ""))
 

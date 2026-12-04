@@ -129,3 +129,57 @@ def test_assert_read_policy_direct():
 def test_strip_forbidden_keys():
     assert strip_forbidden_keys([{"id": 1, "wage": 5, "name": "a"}]) == [{"id": 1, "name": "a"}]
     assert strip_forbidden_keys("not a list") == "not a list"
+
+@pytest.mark.parametrize(("pinned_company", "requested_company", "selected"), [
+    (7, None, 7), (7, 7, 7), (7, 9, None),
+    (None, None, 9), (None, 7, 7), (None, 11, None),
+])
+def test_contract_coverage_respects_company_scope(pinned_company, requested_company, selected, monkeypatch):
+    from unittest.mock import Mock
+
+    from fahas_service import FahasAgent, FahasSecurityError
+    from odoo_config_manager import OdooExecutionScope, use_odoo_scope
+
+    repo = Mock()
+    repo.get_company_ids.return_value = [7, 9]
+    repo.get_default_company.return_value = {"id": 9}
+    repo._execute_kw.side_effect = [{"contract_id": {"searchable": True}}, 10, 8]
+    agent = FahasAgent()
+    monkeypatch.setattr(agent, "get_repository", Mock(return_value=repo))
+    with use_odoo_scope(OdooExecutionScope("default", {}, pinned_company)):
+        if selected is None:
+            with pytest.raises(FahasSecurityError):
+                agent.count_employee_contract_coverage(requested_company)
+            repo._execute_kw.assert_not_called()
+        else:
+            assert agent.count_employee_contract_coverage(requested_company) == (10, 8)
+            for call in repo._execute_kw.call_args_list:
+                assert call.args[3]["context"]["allowed_company_ids"] == [selected]
+            assert repo._execute_kw.call_args.args[2][0][0] == ("company_id", "=", selected)
+    assert repo.get_default_company.call_count == int(pinned_company is None and requested_company is None)
+
+
+@pytest.mark.parametrize(("selected", "groups", "expected"), [
+    (None, [{"company_id": [7, "First"], "__count": 3}], {7: 3, 9: 0, 11: 0}),
+    (7, [{"company_id": [7, "First"], "__count": 3}], {7: 3}),
+    (9, [], {9: 0}),
+    (None, [], {7: 0, 9: 0, 11: 0}),
+])
+def test_group_count_fills_zeroes_in_the_requested_scope(selected, groups, expected, fahas, monkeypatch):
+    from unittest.mock import Mock
+
+    from odoo_config_manager import OdooExecutionScope, use_odoo_scope
+
+    repo = fahas.fake_repo
+    monkeypatch.setattr(repo, "get_company_ids", lambda: [7, 9, 11])
+    monkeypatch.setattr(repo, "get_accessible_companies", lambda: [{"id": k, "name": str(k)} for k in (7, 9, 11)], raising=False)
+    grouped_rpc = Mock(return_value=groups)
+    monkeypatch.setattr(repo._models, "execute_kw", grouped_rpc)
+    with use_odoo_scope(OdooExecutionScope("default", {}, selected)):
+        result = fahas.group_count("hr.employee")
+    assert {group["id"]: group["count"] for group in result["groups"]} == expected
+    assert result["total"] == sum(expected.values())
+    assert grouped_rpc.call_args.args[-1].get("context", {}).get("allowed_company_ids") == (
+        [selected] if selected is not None else None
+    )
+    assert result["domain"] == ([("company_id", "=", selected)] if selected is not None else [])

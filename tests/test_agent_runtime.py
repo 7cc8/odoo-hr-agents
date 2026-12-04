@@ -78,23 +78,30 @@ def test_tool_exception_is_shown_to_the_model_and_the_loop_continues():
     llm = scripted(call(), {"content": "تعذر الاستعلام"})
     run = run_agent(SPEC, [], call_llm=llm, execute_tool=boom)
     tool_msg = llm.seen[1][-1]
-    assert json.loads(tool_msg["content"])["status"] == "error" and "odoo down" in tool_msg["content"]
+    assert json.loads(tool_msg["content"])["status"] == "execution_failure"
+    assert "odoo down" not in tool_msg["content"]
     assert run.answered and run.last_tool_error and not run.steps[0].ok
 
 
 def test_a_slow_tool_times_out_instead_of_hanging():
+    from threading import Event
+    from execution_control import ExecutionStopped
+
     spec = AgentSpec(name="t", tools_schema=SCHEMA, max_turns=2, tool_timeout_s=0.05)
+    release = Event()
 
     def slow(name, args):
-        time.sleep(0.5)
+        release.wait(5)
         return ToolOutcome("late")
 
     llm = scripted(call(), {"content": "تعذر"})
-    started = time.monotonic()
-    run = run_agent(spec, [], call_llm=llm, execute_tool=slow)
-    assert time.monotonic() - started < 0.4
-    assert json.loads(llm.seen[1][-1]["content"])["status"] == "timeout"
-    assert "انتهت مهلة" in run.last_tool_error
+    try:
+        with pytest.raises(ExecutionStopped) as stopped:
+            run_agent(spec, [], call_llm=llm, execute_tool=slow)
+        assert stopped.value.reason == "timeout"
+        assert len(llm.seen) == 1
+    finally:
+        release.set()
 
 
 def test_huge_tool_results_are_truncated_for_the_model_only():
@@ -105,12 +112,15 @@ def test_huge_tool_results_are_truncated_for_the_model_only():
     assert run.steps[0].truncated and run.steps[0].result_chars == 5000
 
 
-def test_malformed_or_non_object_arguments_become_empty_args():
+def test_malformed_or_non_object_arguments_are_rejected_before_execution():
     tool = MagicMock(return_value=ToolOutcome("{}"))
     bad = {"content": "", "tool_calls": [{"id": "a", "function": {"name": "count_records", "arguments": "{not json"}},
                                          {"id": "b", "function": {"name": "count_records", "arguments": "[1, 2]"}}]}
-    run_agent(SPEC, [], call_llm=scripted(bad, {"content": "ok"}), execute_tool=tool)
-    assert [c.args for c in tool.call_args_list] == [("count_records", {}), ("count_records", {})]
+    llm = scripted(bad, {"content": "ok"})
+    run = run_agent(SPEC, [], call_llm=llm, execute_tool=tool)
+    tool.assert_not_called()
+    assert [json.loads(msg["content"])["status"] for msg in llm.seen[1][-2:]] == ["invalid_arguments"] * 2
+    assert run.answered and all(not step.ok for step in run.steps)
 
 
 def test_several_tool_calls_in_one_turn_run_in_order():
@@ -169,8 +179,13 @@ def test_seraj_loop_truncates_huge_results_and_emits_a_dashboard_event(monkeypat
     assert answer == "تم"
     tool_msg = seen[1][-1]
     assert tool_msg["role"] == "tool" and len(tool_msg["content"]) < 8300 and "قُصَّت" in tool_msg["content"]
-    kwargs = events.emit_event.call_args.kwargs
-    assert kwargs["operation_id"] == "op1" and kwargs["event_type"] == "tool_execution"
+    tool_events = [
+        call.kwargs for call in events.emit_event.call_args_list
+        if call.kwargs["event_type"] == "tool_execution"
+    ]
+    assert len(tool_events) == 1
+    kwargs = tool_events[0]
+    assert kwargs["operation_id"] == "op1"
     assert kwargs["metadata"]["tool"] == "search_records" and kwargs["metadata"]["truncated"] is True
 
 

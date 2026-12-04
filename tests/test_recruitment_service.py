@@ -229,7 +229,9 @@ class TestRecruitmentService(unittest.TestCase):
 
         # Success with written "تأكيد"
         self.mock_gw.create_applicant.return_value = 555
-        self.mock_gw.read_applicant.return_value = {"id": 555, "partner_name": "عادل البلوي"}
+        self.mock_gw.read_applicant.side_effect = lambda record_id, fields: {
+            **self.mock_gw.create_applicant.call_args.kwargs, "id": record_id, "approval_status": "draft",
+        }
 
         exec_succ = self.service.apply_applicant(
             approval_token=dry_res.approval_token,
