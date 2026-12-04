@@ -563,6 +563,7 @@ pytest tests/test_labor_law_mudaqqiq_routing.py -v
 
 ## 📚 وثائق ومراجع إضافية
 - [دليل الـ Validator وموفق المعتمد من الكود](docs/validator_and_matching.md)
+- [أدوات المستودع وسجلات التجربة](docs/repository-operations.md)
 - [عمارة التشغيل الحالية](docs/RUNTIME_ARCHITECTURE.md)
 - [دليل الواجهة السابق للأرشيف](docs/UNIFIED_DASHBOARD_GUIDE.md)
 - [خطة التدقيق والمطابقة وإدارة الفشل](failure_codes.py)
