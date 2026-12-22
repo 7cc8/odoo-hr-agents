@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import json
 import time
 import logging
@@ -107,6 +106,11 @@ def _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data):
         handle_musleh_heal_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, run_id)
         return
 
+    if data == "odoo:regen_templates" or data.startswith(("get_tpl:", "gen_tpl:")):
+        from bot.workbook_artifacts import handle_workbook
+        handle_workbook(bot, chat_id, user_id, msg_id, cq_id, data)
+        return
+
     bot.answer_callback_query(cq_id)
 
     if data.startswith("wiz_emp:"):
@@ -122,19 +126,14 @@ def _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data):
 
     if data == "menu:main":
         show_main_menu(bot, chat_id, user_name, message_id=msg_id)
-    elif data == "menu:templates":
-        bot.edit_message_text(
-            chat_id, msg_id,
-            "📥 <b>مستودع قوالب الموارد البشرية (Odoo HR Templates):</b>\n"
-            "────────────────────\n"
-            "اختر القالب الذي تحتاجه وسأرسل لك ملف الإكسل (<code>.xlsx</code>) فوراً في المحادثة:\n\n"
-            "• <b>القالب الشامل:</b> لتأسيس منشأة جديدة من الصفر مع كل الهياكل.\n"
-            "• <b>القوالب المنفصلة:</b> للعمليات اليومية والشهرية للعملاء القائمين.",
-            reply_markup=get_templates_menu_keyboard(),
+    elif data in ("menu:templates", "menu:synthetic_templates"):
+        synthetic = data == "menu:synthetic_templates"
+        text = (
+            "🧪 <b>إنشاء ملف Excel تجريبي:</b>\nاختر نوع الملف. سيحتوي على أمثلة اصطناعية فقط."
+            if synthetic else
+            "📥 <b>قوالب الموارد البشرية المرفقة:</b>\nاختر القالب. يحتوي على أمثلة تجريبية، ولا يستخدم بيانات Odoo الفعلية."
         )
-    elif data.startswith("get_tpl:"):
-        tpl_key = data.split(":", 1)[1]
-        handle_template_request(bot, chat_id, tpl_key, message_id=msg_id)
+        bot.edit_message_text(chat_id, msg_id, text, reply_markup=get_templates_menu_keyboard(synthetic=synthetic))
     elif data == "menu:odoo_capabilities":
         bot.answer_callback_query(cq_id)
         show_odoo_capabilities(bot, chat_id, user_id)
@@ -180,53 +179,6 @@ def _dispatch_callback(bot, chat_id, user_id, user_name, msg_id, cq_id, data):
         )
         cancel_kb = {"inline_keyboard": [[{"text": "❌ تراجع عن الإعداد", "callback_data": "wizard:cancel"}]]}
         bot.edit_message_text(chat_id, msg_id, prompt_text, reply_markup=cancel_kb)
-    elif data == "odoo:regen_templates":
-        bot.edit_message_text(chat_id, msg_id, "⏳ جارِ توليد وتحديث القوالب لبيانات القاعدة النشطة الآن...")
-        try:
-            import subprocess
-            proc = subprocess.run(
-                [sys.executable, "scripts/generate_all_hr_templates.py"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=90
-            )
-            if proc.returncode != 0:
-                err_text = (proc.stderr or proc.stdout or "").strip()
-                if "PermissionError" in err_text or "Permission denied" in err_text:
-                    bot.edit_message_text(
-                        chat_id, msg_id,
-                        "⚠️ <b>تعذر استبدال ملف القالب الموحد:</b>\n"
-                        "ملف القالب مفتوح حالياً في برنامج <b>Microsoft Excel</b> على جهازك.\n\n"
-                        "💡 <b>الحل السريع:</b> يرجى إغلاق ملف الإكسل المفتوح على جهازك، ثم الضغط على زر التحديث مجدداً.",
-                        reply_markup={"inline_keyboard": [
-                            [{"text": "🔄 إعادة محاولة التحديث", "callback_data": "odoo:regen_templates"}],
-                            [{"text": "🔙 القائمة الرئيسية", "callback_data": "menu:main"}],
-                        ]}
-                    )
-                else:
-                    short_err = err_text[-250:] if len(err_text) > 250 else err_text
-                    bot.edit_message_text(
-                        chat_id, msg_id,
-                        f"❌ تعذر تحديث القوالب:\n<code>{short_err}</code>",
-                        reply_markup={"inline_keyboard": [
-                            [{"text": "🔄 إعادة المحاولة", "callback_data": "odoo:regen_templates"}],
-                            [{"text": "🔙 القائمة الرئيسية", "callback_data": "menu:main"}],
-                        ]}
-                    )
-                return
-
-            bot.edit_message_text(
-                chat_id, msg_id,
-                "🎉 <b>تم تحديث وتوليد جميع القوالب الـ 14 بنجاح!</b>\nأصبحت جميع القوائم المنسدلة والمراجع مطابقة لقاعدتك الجديدة.",
-                reply_markup={"inline_keyboard": [
-                    [{"text": "📥 تحميل القوالب الآن", "callback_data": "menu:templates"}],
-                    [{"text": "🔙 القائمة الرئيسية", "callback_data": "menu:main"}],
-                ]}
-            )
-        except Exception as exc:
-            bot.edit_message_text(chat_id, msg_id, f"❌ تعذر تحديث القوالب: <code>{exc}</code>")
     elif data == "wizard:cancel":
         ACTIVE_CONFIG_WIZARDS.pop(str(chat_id), None)
         show_main_menu(bot, chat_id, user_name, message_id=msg_id)

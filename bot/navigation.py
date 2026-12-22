@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import json
 import time
 from pathlib import Path
@@ -20,7 +19,6 @@ from bot.client import (
     TelegramBotClient,
     get_tb_symbol,
     log_telegram_audit,
-    ROOT_DIR,
     ACTIVE_CONFIG_WIZARDS,
     ACTIVE_LEAVE_WIZARDS,
     ACTIVE_ATTENDANCE_WIZARDS,
@@ -36,7 +34,7 @@ from bot.client import (
     ACTIVE_EXPENSE_WIZARDS,
     PENDING_ATTENDANCE_CONFIRMATIONS,
 )
-from bot.keyboards import get_main_menu_keyboard, get_templates_menu_keyboard, TEMPLATES_CATALOG
+from bot.keyboards import get_main_menu_keyboard, get_templates_menu_keyboard
 from bot.domain_wizards import (
     employee_picker_draft, odoo_wizard_state,
     prompt_leave_type_selection,
@@ -112,7 +110,7 @@ def show_odoo_settings_card(bot: TelegramBotClient, chat_id: int | str, message_
             ],
             [
                 {"text": "🏢 تصفح الشركات والفروع", "callback_data": "menu:show_companies"},
-                {"text": "🔄 ولّد قوالب لهذه القاعدة", "callback_data": "odoo:regen_templates"},
+                {"text": "📥 القوالب المرفقة والتجريبية", "callback_data": "menu:templates"},
             ],
             [{"text": "قدرات القراءة في Odoo", "callback_data": "menu:odoo_capabilities"}],
             [
@@ -214,36 +212,6 @@ def show_companies_branches(bot: TelegramBotClient, chat_id: int | str, message_
         bot.send_message(chat_id, text, reply_markup=kb)
 
 
-def handle_template_request(bot: TelegramBotClient, chat_id: int | str, tpl_key: str, message_id: Optional[int] = None) -> None:
-    tpl = TEMPLATES_CATALOG.get(tpl_key)
-    if not tpl:
-        bot.send_message(chat_id, "⚠️ القالب المطلوب غير مسجل.")
-        return
-
-    file_path = ROOT_DIR / tpl["file"]
-    alt_file = file_path.parent / f"{file_path.stem}_updated{file_path.suffix}"
-    if alt_file.exists() and (not file_path.exists() or alt_file.stat().st_mtime > file_path.stat().st_mtime):
-        file_path = alt_file
-
-    if not file_path.exists():
-        bot.send_message(chat_id, f"⏳ جارِ توليد ملف <b>{tpl['title']}</b> للمرة الأولى...")
-        try:
-            import subprocess
-            subprocess.run([sys.executable, "scripts/generate_all_hr_templates.py"], check=True, timeout=60)
-            if alt_file.exists() and (not file_path.exists() or alt_file.stat().st_mtime > file_path.stat().st_mtime):
-                file_path = alt_file
-        except Exception as exc:
-            bot.send_message(chat_id, f"❌ تعذر توليد القالب: <code>{exc}</code>")
-            return
-
-    bot.send_message(chat_id, f"📤 جارِ إرسال <b>{tpl['title']}</b>...")
-    res = bot.send_document(chat_id, file_path, caption=tpl["caption"])
-    if not res.get("ok"):
-        bot.send_message(chat_id, f"❌ فشل إرسال الملف عبر تيليجرام: <code>{res.get('description')}</code>")
-    else:
-        log_telegram_audit(chat_id, chat_id, "template_sent", {"template": tpl_key})
-
-
 def handle_config_wizard_step(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -341,13 +309,13 @@ def handle_config_wizard_step(
                 f"• الموظفون المسجلون: <b>{test_res.get('employee_count', 0)}</b>\n"
                 f"• الأقسام النشطة: <b>{test_res.get('department_count', 0)}</b>\n"
                 f"────────────────────\n"
-                f"✨ حفظتُ هذه الإعدادات بنجاح. أصبحت جميع أدوات الفحص وتوليد القوالب متصلة بقاعدتك مباشرة!\n\n"
+                f"✨ حفظتُ هذه الإعدادات بنجاح. يمكن لأدوات الفحص المصرح بها استخدام الاتصال. القوالب المرفقة والتجريبية مستقلة عن القاعدة.\n\n"
                 f"ماذا تحب أن نفعل الآن؟"
             )
             kb = {
                 "inline_keyboard": [
                     [
-                        {"text": "🔄 ولّد قوالب مخصصة لشركتك", "callback_data": "odoo:regen_templates"},
+                        {"text": "📥 القوالب المرفقة والتجريبية", "callback_data": "menu:templates"},
                     ],
                     [
                         {"text": "📥 استلم القوالب الجاهزة", "callback_data": "menu:templates"},

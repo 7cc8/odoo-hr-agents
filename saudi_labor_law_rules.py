@@ -18,6 +18,9 @@ from enum import Enum
 from typing import Optional, List, Dict, Any, Tuple
 import math
 
+# Transport ceiling for HR scalar inputs, well above business units and below float overflow in the formulas.
+HR_CALCULATION_ABS_LIMIT = 10**18
+
 
 # =============================================================================
 # 1. الثوابت والمعايير النظامية (Statutory Constants)

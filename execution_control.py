@@ -1,10 +1,15 @@
 """Cooperative execution stop at the existing local and outbound boundaries."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from threading import Condition, RLock
 from time import monotonic
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from count_run import CountRun
+    from fahas_inspection import FahasInspection
 
 
 class ExecutionStopped(RuntimeError):
@@ -28,6 +33,15 @@ class ExecutionControl:
         self._write_dispatched = False
         self._listeners = []
         self._deadlines: dict[object, float] = {}
+        self.count_run: CountRun | None = None
+        self.collaboration = None
+        self.programmatic_read = None
+        self.odoo_rpc_calls = 0
+        self.scoped_effect_ref = None
+        self.scoped_effect_finish = None
+        self.scoped_effect_writer = None
+        self.fahas_inspection: FahasInspection | None = None
+        self.operation_id: str | None = None
 
     @property
     def write_dispatched(self) -> bool:
@@ -80,12 +94,22 @@ class ExecutionControl:
             if self._stop is not None:
                 raise self._stop
 
+    @property
+    def run_deadline(self):
+        with self.condition:
+            return self._deadlines.get(self)
+
+    def set_run_deadline(self, deadline):
+        with self.condition:
+            self._deadlines[self] = min(self._deadlines.get(self, deadline), deadline)
+
     @contextmanager
     def tool_budget(self, timeout):
         key = object()
         deadline = monotonic() + timeout
         with self.condition:
             self.check()
+            deadline = min(deadline, self._deadlines.get(self, deadline))
             self._deadlines[key] = deadline
         try:
             yield deadline
@@ -114,12 +138,26 @@ class ExecutionControl:
             return future.result()
 
     @contextmanager
-    def admission(self, *, write=False):
+    def admission(self, *, write=False, before_dispatch=None, odoo_read=False):
         # Admission is synchronized with stop(). An admitted call may already have reached the server.
         with self.condition:
             self.check()
-            self._external += 1
-            self._write_dispatched |= write
+            if before_dispatch is not None:
+                before_dispatch()
+                self.check()
+            program = self.programmatic_read if odoo_read else None
+            boundary = nullcontext()
+            if program is not None:
+                from llm_config_manager import programmatic_settings_boundary
+
+                boundary = programmatic_settings_boundary()
+            with boundary:
+                if program is not None:
+                    program.before_rpc()
+                if odoo_read:
+                    self.odoo_rpc_calls += 1
+                self._external += 1
+                self._write_dispatched |= write
         try:
             yield
         finally:
@@ -142,6 +180,7 @@ def execution_scope(operation_id=None):
         yield current
         return
     control = ExecutionControl()
+    control.operation_id = operation_id
     if operation_id:
         with _active_lock:
             if operation_id in _active:
@@ -174,11 +213,13 @@ def check_execution():
         control.check()
 
 
-def external_call(call, *args, write=False, **kwargs):
+def external_call(call, *args, write=False, before_dispatch=None, odoo_read=False, **kwargs):
     control = _current.get()
     if control is None:
+        if before_dispatch is not None:
+            raise PermissionError("Effect dispatch requires an admitted execution")
         return call(*args, **kwargs)
-    with control.admission(write=write):
+    with control.admission(write=write, before_dispatch=before_dispatch, odoo_read=odoo_read):
         return call(*args, **kwargs)
 
 
@@ -192,7 +233,7 @@ def external_response(opener, *args, **kwargs):
             yield response
 
 
-async def await_execution(control, function, **kwargs):
+async def await_execution(control, function, *, candidate_deadline=None, **kwargs):
     """Stop waiting promptly. A started thread keeps the same stopped control."""
     import asyncio
 
@@ -208,7 +249,17 @@ async def await_execution(control, function, **kwargs):
     with control.notify_on_stop(wake):
         task = asyncio.create_task(asyncio.to_thread(function, **kwargs))
         try:
-            await asyncio.wait((task, stopped), return_when=asyncio.FIRST_COMPLETED)
+            pending = (task, stopped)
+            if candidate_deadline is not None:
+                while not any(item.done() for item in pending):
+                    remaining = candidate_deadline - monotonic()
+                    if remaining <= 0:
+                        # Only an activated count puts this deadline on the control.
+                        control.check()
+                        break
+                    await asyncio.wait(pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED)
+            if not any(item.done() for item in pending):
+                await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             control.check()
             return task.result()
         finally:

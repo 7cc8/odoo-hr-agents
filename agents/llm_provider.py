@@ -19,6 +19,9 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("llm_provider")
 
+LOCAL_COLLABORATION_URL = "http://127.0.0.1:11434/v1"
+LOCAL_COLLABORATION_MODEL = "qwen3.5:9b"
+
 
 class LLMProvider:
     """مدير موحد لمزودي LLM (محلي، سحابي، تلقائي، وتراجعي)"""
@@ -80,6 +83,25 @@ class LLMProvider:
         logger.warning("No LLM provider available, using fallback")
         return "fallback"
     
+    @staticmethod
+    def scoped_chat(base_url, model, api_key, messages, *, local, timeout, reasoning_effort=None):
+        """One pinned OpenAI-compatible request under an explicit admitted profile."""
+        from llm_config_manager import chat_request_target, open_provider_request
+
+        url, native = chat_request_target(base_url)
+        if native or timeout <= 0:
+            raise ValueError("Unsupported scoped model route or deadline")
+        payload = {"model": model, "messages": messages, "temperature": 0,
+                   "stream": False, "max_tokens": 128}
+        if reasoning_effort is not None:
+            if (reasoning_effort != "none" or not local or api_key is not None
+                    or base_url != LOCAL_COLLABORATION_URL or model != LOCAL_COLLABORATION_MODEL):
+                raise ValueError("Reasoning control is unsupported for this scoped model route")
+            payload["reasoning_effort"] = reasoning_effort
+        with external_response(open_provider_request, base_url, url, api_key, local=local,
+                               data=json.dumps(payload).encode(), timeout=timeout) as response:
+            return json.load(response)
+
     def _get_default_model(self) -> str:
         """الحصول على النموذج الافتراضي للمزود النشط"""
         if self.provider == "cloud":

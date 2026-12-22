@@ -1885,6 +1885,14 @@
                 <input id="llmAllowFallback" type="checkbox" checked />
                 استخدام المحرك الآخر تلقائيًا عند تعذّر استجابة المحرك الأساسي
               </label>
+              <label class="llm-fallback-option">
+                <input id="llmProgrammaticTools" type="checkbox" aria-describedby="llmProgrammaticHelp" disabled />
+                الاستدعاء البرمجي للأدوات
+              </label>
+              <p id="llmProgrammaticHelp" class="settings-help">
+                خيار للمحرك المحلي المؤهل في الوضع اليدوي. يسمح بتركيب قراءات محدودة للوظائف ومكافآت نهاية الخدمة وحساب إجمالي السجلات المتحقق منها.
+                يبقى الاستدعاء المعتاد متاحًا. لا يضيف الخيار صلاحيات ولا يشغّل شيفرة.
+              </p>
             </div>
 
             <!-- 3. قسم الذكاء الاصطناعي السحابي (Cloud AI Provider) -->
@@ -2096,7 +2104,7 @@
                   border-top: 1px solid var(--rule, rgba(148, 163, 184, 0.12));
                   padding-top: 14px;
                 ">
-              <div id="llmSaveStatusMsg" style="font-size: 12.5px"></div>
+              <div id="llmSaveStatusMsg" role="status" style="font-size: 12.5px"></div>
               <button id="saveLlmBtn" type="submit" class="btn btn-primary"
                 style="padding: 8px 20px; font-weight: 600; font-size: 13.5px">
                 حفظ وتطبيق إعدادات الذكاء الاصطناعي
@@ -2605,7 +2613,7 @@
     </div>
     <!-- ==================== FRONTEND APPLICATION ENGINE ==================== -->
   <div id="dashboardNotice" role="status" aria-live="polite"></div>
-  <script src="/frontend/js/moxen-despliegue.js?v=20261127_2"></script>
+  <script src="/frontend/js/agent-flight.js?v=1"></script>
   <script src="/frontend/js/dashboard.js?v=20261129_2"></script>
   <script src="/frontend/js/hr-services.js?v=20261129_2"></script>
   <script src="/frontend/js/odoo-capabilities.js?v=1"></script>

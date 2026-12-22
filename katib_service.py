@@ -203,6 +203,23 @@ class KatibService:
                     "schema_fingerprint": approved.get("_verified_schema", {}).get("schema_fingerprint"),
                 })
 
+    def execute_scoped_job_rename(self, action, schema_pin, revalidate, before_dispatch):
+        """Run the one I4 effect through the established scope and write gateway."""
+        from odoo_config_manager import current_odoo_scope
+
+        scope = current_odoo_scope()
+        control = current_execution()
+        if (control is None or control.scoped_effect_writer is not before_dispatch
+                or scope is None or scope.config.get("url") != "https://synthetic.invalid"
+                or scope.config.get("db") not in ALLOWED_TEST_DBS
+                or action["model"] != "hr.job" or action["action_type"] != "update"
+                or set(action["values"]) != {"name"} or not callable(before_dispatch)):
+            raise KatibSecurityError("Unsupported scoped job effect.")
+        gateway = self._get_gateway()
+        _require_approved_gateway(gateway, {"_verified_schema":schema_pin})
+        revalidate()
+        return gateway.write_record("hr.job",action["record_id"],action["values"],before_dispatch=before_dispatch)
+
     def _execute_bound_action(self, action: Dict[str, Any], action_type: str) -> Dict[str, Any]:
         model = action["model"]
         record_id = action.get("record_id") or action.get("employee_id")

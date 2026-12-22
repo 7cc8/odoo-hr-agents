@@ -138,6 +138,8 @@ function debounce(func, wait = 250) {
 // 2. GLOBAL STATE
 // =========================================================================
 let currentOperationId = null;
+const observedTerminalOperations = new Map();
+const submittingApprovalPlans = new Set();
 const presentedExcelPreviews = new Map();
 let lastEventSequence = 0;
 let pollingInterval = null;
@@ -242,6 +244,10 @@ const STATUS_MAP_AR = {
   waiting_clarification: "ينتظر توضيح المستخدم",
   waiting_approval: "ينتظر الاعتماد",
   partial: "تنفيذ جزئي",
+  denied: "رُفض التنفيذ",
+  timed_out: "انتهت مهلة التنفيذ",
+  needs_clarification: "ينتظر توضيح المستخدم",
+  unknown: "حالة التنفيذ غير متاحة",
   executing_write: "ينفذ التعديل",
   verifying_result: "يتحقق من النتيجة",
   documenting_audit: "يوثق العملية",
@@ -1280,7 +1286,11 @@ function toggleApiKeyVisibility() {
   input.type = input.type === "password" ? "text" : "password";
 }
 
+let savedProgrammaticTools = false;
+
 async function loadLlmSettings() {
+  const programmatic = document.getElementById("llmProgrammaticTools");
+  if (programmatic) programmatic.disabled = true;
   try {
     const res = await apiFetch("/api/settings/llm");
     const data = await res.json();
@@ -1288,6 +1298,11 @@ async function loadLlmSettings() {
 
     const cfg = data.config;
     const health = data.health || {};
+    if (programmatic) {
+      savedProgrammaticTools = cfg.programmatic_tools_enabled === true;
+      programmatic.checked = savedProgrammaticTools;
+      programmatic.disabled = false;
+    }
 
     document.getElementById("llmAllowFallback").checked =
       cfg.mode === "auto" && cfg.fallback_enabled !== false;
@@ -1626,7 +1641,9 @@ async function saveLlmSettings(e) {
     const localModel =
       document.getElementById("localModelInput")?.value?.trim() || "";
 
+    const programmatic = document.getElementById("llmProgrammaticTools");
     const payload = {
+      programmatic_tools_enabled: programmatic && !programmatic.disabled ? programmatic.checked : undefined,
       mode: mode,
       active_provider: activeProvider,
       fallback_enabled: mode === "auto",
@@ -1657,12 +1674,19 @@ async function saveLlmSettings(e) {
         '<span style="color: var(--color-phosphor-green); font-weight: bold; font-size: 13.5px;">تم حفظ وتطبيق إعدادات الذكاء الاصطناعي بنجاح</span>';
     }
 
+    if (programmatic) {
+      savedProgrammaticTools = data.config?.programmatic_tools_enabled === true;
+      programmatic.checked = savedProgrammaticTools;
+    }
+
     // Clear password field to avoid keeping plaintext in DOM
     const keyInput = document.getElementById("cloudApiKeyInput");
     if (keyInput) keyInput.value = "";
 
     await loadLlmSettings();
   } catch (err) {
+    const programmatic = document.getElementById("llmProgrammaticTools");
+    if (programmatic) programmatic.checked = savedProgrammaticTools;
     if (statusMsg) {
       statusMsg.innerHTML = `<span style="color: var(--bad); font-weight: bold;">خطأ في الحفظ: ${escapeHtml(err.message)}</span>`;
     }
@@ -2057,14 +2081,22 @@ function toggleReasoning(el) {
 let chatAbortController = null;
 
 async function stopCurrentSerajOperation() {
+  const operationId = currentOperationId;
+  const controller = chatAbortController;
   let message = "أُوقف انتظار الرد في المتصفح. لم يؤكد الخادم إيقاف العملية.";
-  if (currentOperationId) {
+  if (operationId) {
     try {
-      const response = await apiFetch(`/api/seraj/cancel/${currentOperationId}`, { method: "POST" });
+      const response = await apiFetch(`/api/seraj/cancel/${encodeURIComponent(operationId)}`, { method: "POST" });
       const data = await response.json();
-      if (response.ok) {
-        currentOperationStatus = data.execution_status;
-        message = data.message || (data.execution_status === "inconclusive"
+      if (operationId !== currentOperationId) return;
+      if (response.ok && data.status === "success") {
+        if (data.operation?.operation_id === operationId) {
+          const op = protectedOperationSnapshot(data.operation);
+          updateOperationBadges(op);
+          updateProcessStepper(op.events || [], op);
+        }
+        currentOperationStatus = observedTerminalOperations.get(operationId)?.operation_state.status || data.execution_status;
+        message = data.message || (currentOperationStatus === "inconclusive"
           ? "توقفت الطلبات اللاحقة. النتيجة غير محسومة." : "توقف التنفيذ.");
       } else if (response.status === 409) {
         message = data.detail || message;
@@ -2073,7 +2105,8 @@ async function stopCurrentSerajOperation() {
       // The browser can stop waiting even when the server has not confirmed a stop.
     }
   }
-  if (chatAbortController) chatAbortController.abort();
+  if (operationId !== currentOperationId) return;
+  if (controller) controller.abort();
   stopLiveEventPolling();
   hideTypingIndicator();
   setChatButtonStopping(false);
@@ -2698,6 +2731,7 @@ function handleClarificationChoice(action, clarificationId) {
   if (!/^[a-f0-9]{32}$/.test(clarificationId) || !["archive", "delete"].includes(action)) return;
   const choice = action === "archive" ? "أرشفة" : "حذف نهائي";
   const requestedChatId = currentChatId;
+  const requestedOperationId = currentOperationId;
   appendUserMessage(choice);
   showTypingIndicator();
   setSerajBusy("سراج يوجه الإجراء المحدد…");
@@ -2714,7 +2748,7 @@ function handleClarificationChoice(action, clarificationId) {
   })
     .then((r) => r.json())
     .then((data) => {
-      if (currentChatId !== requestedChatId) return;
+      if (currentChatId !== requestedChatId || currentOperationId !== requestedOperationId) return;
       if (data.status !== "success") throw new Error(data.detail || "تعذر استكمال الطلب.");
       applyChatResponseScope(data, choice);
       if (data.operation_id) currentOperationId = data.operation_id;
@@ -3460,8 +3494,10 @@ function startLiveEventPolling(opId) {
   setStreamConnected(false, "جارٍ الاتصال بسجل العملية…");
 
   const endpoint = `/api/agents/operations/${encodeURIComponent(opId)}`;
-  const terminal = new Set(["completed", "failed", "cancelled", "inconclusive"]);
-  let reportedStatus = null;
+  const prior = observedTerminalOperations.get(opId);
+  if (prior) lastEventSequence = prior.events?.at(-1)?.sequence || 0;
+  let reportedStatus = prior?.operation_state.status || null;
+  let terminal = Boolean(prior);
   let busy = false;
   const isCurrent = () => pollingInterval === timer && opId === currentOperationId;
 
@@ -3475,28 +3511,33 @@ function startLiveEventPolling(opId) {
       const data = await response.json();
       if (!isCurrent()) return;
       if (data.status !== "success") throw new Error("تعذر قراءة سجل العملية");
-      if (data.operation_status === "unknown") {
+      if (data.operation_status === "unknown" && !data.operation_state) {
         if (chatRequestInFlight) return;
         throw new Error("لم يظهر سجل العملية بعد");
       }
 
-      if (data.events?.length || reportedStatus !== data.operation_status) {
+      if (data.replay_gap || data.events?.length || reportedStatus !== (data.operation_state?.status || data.operation_status)) {
         const snapshot = await apiFetch(endpoint);
         if (!isCurrent()) return;
         if (!snapshot.ok) throw new Error(`HTTP ${snapshot.status}`);
         const payload = await snapshot.json();
         if (!isCurrent()) return;
         if (!payload.operation) throw new Error("تعذر قراءة حالة العملية");
-        const op = payload.operation;
+        if (payload.operation.operation_id !== opId) throw new Error("تعذر التحقق من سجل العملية");
+        const op = protectedOperationSnapshot(payload.operation);
         const events = op.events || [];
+        const sequence = events.at(-1)?.sequence || 0;
+        const state = op.operation_state;
+        if ((!data.replay_gap && sequence < lastEventSequence) || (terminal && !state?.terminal)) return;
         updateOperationBadges(op);
         updateProcessStepper(events, op);
-        lastEventSequence = events.reduce((seq, event) => Math.max(seq, event.sequence || 0), lastEventSequence);
-        reportedStatus = currentOperationStatus = op.status;
+        lastEventSequence = sequence;
+        reportedStatus = currentOperationStatus = state?.status || op.status;
+        terminal = state?.terminal ?? ["completed", "failed", "cancelled", "inconclusive", "partial"].includes(op.status);
       }
 
       streamConsecutiveErrors = 0;
-      if (terminal.has(reportedStatus) && !chatRequestInFlight) {
+      if (terminal && !chatRequestInFlight) {
         stopLiveEventPolling();
         resetAllAgentsToIdle();
         setStreamConnected(true, "انتهت متابعة العملية");
@@ -3880,7 +3921,9 @@ function renderHitlDiffTable(pendingAction) {
   if (addBtn) addBtn.style.display = employeePlan && ["create", "update"].includes(type) ? "inline-flex" : "none";
 
   if (planCodeBadge && pendingAction.plan_id) {
-    planCodeBadge.textContent = `خطة: ${pendingAction.plan_id}`;
+    const scope = [pendingAction.model, pendingAction.record_id ?? pendingAction.employee_id,
+      pendingAction.company_id, pendingAction.connection_id, pendingAction.expires_at].filter(value => value != null);
+    planCodeBadge.textContent = ["خطة: " + pendingAction.plan_id, ...scope].join(" · ");
   }
 
   // Purge any stray dummy custom_field keys
@@ -4100,11 +4143,16 @@ async function executeHitlApproval() {
     const act = window.currentHitlPendingAction;
     const opId = act.source_operation_id || act.operation_id || currentOperationId;
     const planId = act.plan_id;
+    const chatId = currentChatId;
+    const selectedOperation = currentOperationId;
+    if (observedTerminalOperations.has(opId) || submittingApprovalPlans.has(opId)) return;
     if (planId && window.editedHitlPlanId === planId) {
       appendSerajMessage("تغيّرت قيم المعاينة. اطلب معاينة جديدة بالقيم المطلوبة قبل الاعتماد.");
       return;
     }
 
+    submittingApprovalPlans.add(opId);
+    window.currentHitlPendingAction = null;
     hideHitlGate();
     appendUserMessage("اعتماد التعديلات وقيدها في Odoo");
     showTypingIndicator();
@@ -4115,12 +4163,14 @@ async function executeHitlApproval() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          chat_id: currentChatId,
+          chat_id: chatId,
           operation_id: opId,
-          plan_id: planId
+          plan_id: planId,
+          ...(act.preview_hash ? { preview_hash: act.preview_hash } : {})
         }),
       });
       const data = await res.json();
+      if (currentChatId !== chatId || currentOperationId !== selectedOperation) return;
       if (data.execution_status || data.status === "success") {
         appendSerajMessage(data.response || "تعذّر تحديد نتيجة الاعتماد.", data.pending_action, null, null, null, data.llm_meta);
         if (data.operation) {
@@ -4133,10 +4183,12 @@ async function executeHitlApproval() {
     } catch (err) {
       appendSerajMessage("❌ تعذر إرسال إذن الاعتماد: " + err.message);
     } finally {
-      hideTypingIndicator();
-      setSerajIdle();
-      window.currentHitlPendingAction = null;
-      window.currentHitlPendingValues = {};
+      submittingApprovalPlans.delete(opId);
+      if (currentChatId === chatId && currentOperationId === selectedOperation) {
+        hideTypingIndicator();
+        setSerajIdle();
+        if (!window.currentHitlPendingAction) window.currentHitlPendingValues = {};
+      }
     }
     return;
   }
@@ -4188,8 +4240,8 @@ async function executeHitlCancel() {
         }),
       });
       const data = await res.json();
-      const stoppedStatus = data.execution_status || data.operation?.status;
-      if (!res.ok || data.status !== "success" || !["cancelled", "inconclusive", "failed"].includes(stoppedStatus)) {
+      const stoppedStatus = data.operation?.operation_state?.status || data.execution_status || data.operation?.status;
+      if (!res.ok || data.status !== "success" || !["cancelled", "inconclusive", "failed", "timed_out"].includes(stoppedStatus)) {
         appendSerajMessage(data.detail || "تعذر تأكيد إلغاء العملية.");
         return;
       }
@@ -4220,8 +4272,6 @@ async function executeHitlCancel() {
     clearInterval(pollingInterval);
     pollingInterval = null;
   }
-  currentOperationStatus = "cancelled";
-
   const condActions = document.getElementById("conditionalActions");
   const hasBatchConditional = condActions && condActions.style.display !== "none";
   if (hasBatchConditional && typeof approveConditional === "function") {
@@ -4372,9 +4422,22 @@ function openPillarDetails(pillarKey) {
   overlay.classList.add("is-open");
 }
 
+function protectedOperationSnapshot(op) {
+  const state = op?.operation_state;
+  if (!op?.operation_id) return op;
+  const terminal = observedTerminalOperations.get(op.operation_id);
+  if (terminal) return terminal;
+  if (state?.source === "runtime" && state.terminal && state.run_id === op.operation_id) {
+    observedTerminalOperations.set(op.operation_id, op);
+  }
+  return op;
+}
+
 function updateOperationBadges(op) {
   if (!op) return;
-  currentOperationStatus = op.status || op.final_status_code;
+  op = protectedOperationSnapshot(op);
+  const state = op.operation_state;
+  currentOperationStatus = state?.status || op.status || op.final_status_code;
   window.currentOperationObj = op;
   window.currentActiveAgent = op.active_agent;
   if (currentOperationId) {
@@ -4386,9 +4449,11 @@ function updateOperationBadges(op) {
   const agBadge = document.getElementById("activeOpAgentBadge");
   if (stBadge) {
     stBadge.textContent =
-      op.status_label || STATUS_MAP_AR[op.status] || op.status;
-    const isOpDone = (op.status === "completed" || op.status === "approved" || op.status === "success");
-    const isOpFail = (op.status === "failed" || op.status === "error");
+      state?.status === "completed" && !state.verified_completion
+        ? "انتهت المعالجة · التحقق غير مثبت"
+        : state?.status_label || op.status_label || STATUS_MAP_AR[op.status] || op.status;
+    const isOpDone = state?.verified_completion === true;
+    const isOpFail = ["failed", "error", "denied", "timed_out"].includes(currentOperationStatus);
     stBadge.className = `badge ${isOpDone ? "badge-success" : isOpFail ? "badge-error" : "badge-warning"}`;
   }
   if (agBadge) agBadge.textContent = resolveAgentMeta(op.active_agent).name_ar;
@@ -4398,6 +4463,7 @@ function updateOperationBadges(op) {
     .forEach((c) => c.classList.remove("is-active"));
   if (
     op.active_agent &&
+    !state?.terminal &&
     op.status !== "completed" &&
     op.status !== "failed"
   ) {
@@ -4474,10 +4540,10 @@ function updateProcessStepper(events, opOverride) {
   const stepper = document.getElementById("processStepper");
   if (!stepper) return;
 
-  const evtList = Array.isArray(events) ? events : [];
-  const op = opOverride || window.currentOperationObj || {};
-  const opStatus = op.status || (evtList.length ? "in_progress" : "idle");
-  const terminal = ["completed", "failed", "cancelled", "inconclusive"].includes(opStatus);
+  const op = protectedOperationSnapshot(opOverride || window.currentOperationObj || {});
+  const evtList = opOverride && op !== opOverride ? (op.events || []) : (Array.isArray(events) ? events : []);
+  const opStatus = op.operation_state?.status || op.status || (evtList.length ? "in_progress" : "idle");
+  const terminal = op.operation_state?.terminal ?? ["completed", "failed", "cancelled", "inconclusive", "partial"].includes(opStatus);
   const completed = evtList.filter(e => ["completed", "success"].includes(e.status)).length;
   const count = document.getElementById("processStepCount");
   const subtitle = document.getElementById("stepperSubtitle");
@@ -6061,7 +6127,7 @@ async function updateAgentTimeline(operationId) {
     if (!res.ok) throw new Error("فشل استرجاع تتبع الوكلاء");
     const data = await res.json();
     const events = data.events || [];
-    renderAgentTimeline(events, data.operation_status);
+    renderAgentTimeline(events, data.operation_state?.status || data.operation_status);
   } catch (err) {
     console.warn("Timeline fetch error:", err);
   }

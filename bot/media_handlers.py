@@ -6,6 +6,7 @@ import sys
 import json
 import time
 import logging
+from threading import Lock
 import re
 import urllib.request
 import urllib.error
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from uuid import uuid4
 
+from approval_schema import approval_ttl_minutes
 import dry_run_report
 import parser
 from odoo_readonly_repository import OdooReadonlyRepository
@@ -224,6 +226,41 @@ def handle_voice_message(
     return transcribed_text
 
 
+_confirmation_lock = Lock()
+_last_confirmation_prompt: dict[str, dict] = {}
+CONFIRMATION_EXPIRED_MESSAGE = "انتهت صلاحية التأكيد. يرجى مراجعة المعاينة والموافقة عليها من جديد."
+_CONFIRMATION_REPLY_MESSAGE = "يرجى الرد بكلمة «تأكيد» على رسالة التأكيد الخاصة بالمعاينة الحالية."
+
+
+def _confirmation_is_current(pending, now):
+    clicked, expires, ttl = (pending.get(key) for key in ("timestamp", "expires_at", "ttl_seconds"))
+    return (
+        all(type(value) in (int, float) and 0 <= value < float("inf") for value in (clicked, expires, ttl))
+        and ttl > 0 and expires == clicked + ttl and clicked <= now <= expires
+    )
+
+
+def claim_pending_confirmation(chat_id, user_id, reply_to):
+    """Check and detach the exact preview under the same lock used for callbacks."""
+    key = str(chat_id)
+    with _confirmation_lock:
+        pending = PENDING_CONFIRMATIONS.get(key)
+        if pending is None:
+            last = _last_confirmation_prompt.get(key)
+            if reply_to is not None and last and reply_to == last["prompt_id"]:
+                return None, CONFIRMATION_EXPIRED_MESSAGE
+            return None, None
+        if pending.get("user_id") != str(user_id):
+            return None, "المعاينة غير متاحة. أعد فحص الملف."
+        if not _confirmation_is_current(pending, time.time()):
+            del PENDING_CONFIRMATIONS[key]
+            return None, CONFIRMATION_EXPIRED_MESSAGE
+        prompt_id = pending.get("prompt_id")
+        if (pending.get("reply_required") or reply_to is not None) and (prompt_id is None or reply_to != prompt_id):
+            return None, _CONFIRMATION_REPLY_MESSAGE
+        return PENDING_CONFIRMATIONS.pop(key), None
+
+
 def handle_approval_callback(
     bot: TelegramBotClient,
     chat_id: int | str,
@@ -236,8 +273,16 @@ def handle_approval_callback(
     """Handles button clicks and requires written confirmation before execution (Section 5.1)."""
     action, run_id = data.split(":", 1)
 
+    key = str(chat_id)
     if action == "cancel":
-        PENDING_CONFIRMATIONS.pop(str(chat_id), None)
+        with _confirmation_lock:
+            pending = PENDING_CONFIRMATIONS.get(key)
+            unrelated = pending and (pending.get("run_id"), pending.get("user_id")) != (run_id, str(user_id))
+            if not unrelated:
+                PENDING_CONFIRMATIONS.pop(key, None)
+        if unrelated:
+            bot.answer_callback_query(callback_query_id, "المعاينة غير متاحة. أعد فحص الملف.")
+            return
         bot.answer_callback_query(callback_query_id, "تراجعتَ عن العملية.")
         bot.edit_message_text(chat_id, message_id, f"🚫 <b>تراجعتَ عن اعتماد العملية:</b> <code>{run_id}</code>")
         log_telegram_audit(user_id, chat_id, "cancel_clicked", {"run_id": run_id})
@@ -255,23 +300,51 @@ def handle_approval_callback(
         bot.answer_callback_query(callback_query_id, "المعاينة غير متاحة. أعد فحص الملف.")
         return
 
-    # Written confirmation refers to the exact report in the earlier Telegram message.
-    PENDING_CONFIRMATIONS[str(chat_id)] = {
-        "run_id": run_id,
-        "preview_hash": session["preview_hash"],
-        "company_id": session["company_id"],
-        "user_id": str(user_id),
-        "user_name": user_name,
-        "timestamp": time.time(),
-    }
+    # Resolve configuration once per accepted click and keep that deadline with its preview.
+    with _confirmation_lock:
+        now = time.time()
+        current = PENDING_CONFIRMATIONS.get(key)
+        previous = _last_confirmation_prompt.get(key)
+        duplicate = previous and previous["callback_id"] == callback_query_id
+        current_valid = current and _confirmation_is_current(current, now)
+        if current and (current.get("run_id"), current.get("user_id"), current.get("preview_hash")) != (
+            run_id, str(user_id), session["preview_hash"]
+        ):
+            notice = "المعاينة الحالية بانتظار التأكيد أو الإلغاء."
+        elif duplicate or current_valid:
+            notice = ("يلزم تأكيد كتابي للمتابعة" if current_valid
+                      else CONFIRMATION_EXPIRED_MESSAGE)
+        else:
+            notice = None
+            ttl = approval_ttl_minutes() * 60
+            pending = {
+                "run_id": run_id, "preview_hash": session["preview_hash"], "company_id": session["company_id"],
+                "user_id": str(user_id), "user_name": user_name, "timestamp": now,
+                "expires_at": now + ttl, "ttl_seconds": ttl,
+                "callback_id": callback_query_id, "reply_required": previous is not None,
+                "prompt_id": None if previous else message_id,
+            }
+            PENDING_CONFIRMATIONS[key] = pending
+            _last_confirmation_prompt[key] = pending
 
+    if notice:
+        bot.answer_callback_query(callback_query_id, notice)
+        return
     bot.answer_callback_query(callback_query_id, "يلزم تأكيد كتابي للمتابعة")
     confirm_prompt = (
         f"⚠️ <b>تأكيد أمان إلزامي</b>\n"
         f"أنت على وشك إضافة بيانات الفحص <code>{run_id}</code> فعلياً إلى خادم Odoo.\n\n"
         f"لحماية بيانات المنشأة من أي ضغطة غير مقصودة، اكتب كلمة <b>«تأكيد»</b> في المحادثة للمتابعة."
     )
-    bot.edit_message_text(chat_id, message_id, confirm_prompt)
+    if pending["reply_required"]:
+        response = bot.send_message(chat_id, confirm_prompt + "\n" + _CONFIRMATION_REPLY_MESSAGE,
+                                    reply_markup={"force_reply": True})
+        prompt_id = response.get("result", {}).get("message_id") if isinstance(response, dict) else None
+        with _confirmation_lock:
+            if PENDING_CONFIRMATIONS.get(key) is pending:
+                pending["prompt_id"] = prompt_id if type(prompt_id) is int else None
+    else:
+        bot.edit_message_text(chat_id, message_id, confirm_prompt)
     log_telegram_audit(user_id, chat_id, "written_confirm_requested", {"run_id": run_id})
 
 

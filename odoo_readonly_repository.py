@@ -90,7 +90,7 @@ class OdooReadonlyRepository:
 
     def connect(self) -> None:
         common = controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-        uid = external_call(common.authenticate, self.db, self.username, self.api_key, {})
+        uid = external_call(common.authenticate, self.db, self.username, self.api_key, {}, odoo_read=True)
         if not uid:
             raise OdooReadonlyAuthenticationError("Authentication failed")
         self._common = common
@@ -100,7 +100,7 @@ class OdooReadonlyRepository:
     def version(self) -> Dict[str, Any]:
         if self._server_version_cache is None:
             common = controlled_rpc_proxy(f"{self.url}/xmlrpc/2/common", allow_none=True)
-            self._server_version_cache = external_call(common.version)
+            self._server_version_cache = external_call(common.version, odoo_read=True)
         return self._server_version_cache
 
     def _ensure_connected(self) -> None:
@@ -111,7 +111,7 @@ class OdooReadonlyRepository:
         # ServerProxy reuses one HTTP connection, which cannot serve overlapping calls.
         with self._rpc_lock:
             self._ensure_connected()
-            return external_call(self._models.execute_kw, self.db, self.uid, self.api_key, model, method, args, kwargs or {})
+            return external_call(self._models.execute_kw, self.db, self.uid, self.api_key, model, method, args, kwargs or {}, odoo_read=True)
 
     def count_pending_disciplinary_actions(self) -> Optional[int]:
         try:

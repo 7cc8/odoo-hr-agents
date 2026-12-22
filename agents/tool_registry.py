@@ -31,7 +31,19 @@ class InvalidToolArguments(ValueError):
     """Arguments do not meet the registered contract."""
 
 
-def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
+HR_CALCULATION_TOOLS = frozenset({
+    "calculate_end_of_service", "calculate_gosi", "calculate_overtime",
+    "get_annual_leave_entitlement", "validate_probation_period", "validate_loan_deduction",
+})
+WITHDRAWN_CALCULATION_TOOL = "run_hr_calculation_sandbox"
+
+
+def parse_tool_arguments(raw: Any, *, tool_name: str = "") -> Dict[str, Any]:
+    calculation = isinstance(tool_name, str) and tool_name in HR_CALCULATION_TOOLS
+    if calculation and ((isinstance(raw, str) and len(raw) > 4096)
+                        or (isinstance(raw, dict) and len(raw) > 5)):
+        raise InvalidToolArguments("معاملات الحساب أكبر من الحد المسموح.")
+
     def reject_constant(value):
         raise ValueError("JSON numbers must be finite")
 
@@ -41,12 +53,29 @@ def parse_tool_arguments(raw: Any) -> Dict[str, Any]:
             raise ValueError("Duplicate JSON properties")
         return value
 
+    def bounded_integer(value):
+        if len(value.lstrip("-")) > 19:
+            raise ValueError("Integer exceeds calculation bounds")
+        return int(value)
+
+    def bounded_float(value):
+        if len(value) > 64:
+            raise ValueError("Number exceeds calculation bounds")
+        parsed = float(value)
+        mantissa = value.lower().partition("e")[0]
+        if not math.isfinite(parsed) or (parsed == 0 and any(c in "123456789" for c in mantissa)):
+            raise ValueError("Number is outside the floating-point range")
+        return parsed
+
+    hooks = {"parse_int": bounded_integer, "parse_float": bounded_float} if calculation else {}
     try:
-        args = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=unique_properties) if isinstance(raw, str) else raw
+        args = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=unique_properties, **hooks) if isinstance(raw, str) else raw
     except (ValueError, RecursionError) as exc:
         raise InvalidToolArguments("معاملات الأداة ليست JSON صالحًا.") from exc
     if not isinstance(args, dict):
         raise InvalidToolArguments("يجب أن تكون معاملات الأداة كائن JSON.")
+    if calculation and len(args) > 5:
+        raise InvalidToolArguments("معاملات الحساب أكبر من الحد المسموح.")
     return args
 
 
@@ -266,12 +295,14 @@ class ToolRegistry:
         trusted_scope: Optional[Dict[str, Any]] = None,
     ) -> Any:
         """Authorize and validate once, then invoke exactly one implementation."""
-        from execution_control import check_execution
+        from execution_control import check_execution, current_execution
         from odoo_config_manager import current_odoo_scope
 
         check_execution()
         if not isinstance(tool_name, str) or not tool_name:
             raise ToolNotFound("Missing tool name")
+        if tool_name == WITHDRAWN_CALCULATION_TOOL:
+            raise ToolNotFound("Host source execution is unavailable.")
         tool = self.get_tool(tool_name)
         missing = tool is None
         if missing and read_only and legacy_reader is not None:
@@ -283,7 +314,7 @@ class ToolRegistry:
         if tool.requires_approval and not approved:
             raise PermissionError(f"Tool {tool_name} requires approval before execution")
 
-        raw_args = parse_tool_arguments(args)
+        raw_args = parse_tool_arguments(args, tool_name=tool_name)
         if {"session_owner", "target_identity", "connection_identity", "approved", "agent_name"} & raw_args.keys():
             raise PermissionError("هوية التنفيذ والتفويض تُثبت من سياق الخادم.")
         call_args = tool.validate_arguments(raw_args)
@@ -306,12 +337,26 @@ class ToolRegistry:
         except TypeError as exc:
             raise InvalidToolArguments("عقد الأداة لا يطابق معاملات التنفيذ.") from exc
 
+        from count_run import active_count_run
+
+        count_run = active_count_run()
+        if count_run is not None:
+            count_run.authorize_tool(tool_name, agent_name, tool.is_read_only, tool.requires_approval, call_args)
+        control = current_execution()
+        if control is not None and control.collaboration is not None and control.fahas_inspection is None:
+            raise PermissionError("No tool invocation was admitted for this collaboration step")
+        if control is not None and control.fahas_inspection is not None:
+            from fahas_inspection import check_inspection_dispatch
+
+            check_inspection_dispatch(tool_name, agent_name, tool.is_read_only, tool.requires_approval, call_args)
         check_execution()
         # The injected reader is selected up front. An execution failure never triggers another call.
         if read_only and legacy_reader is not None and tool_name in LEGACY_FAHAS_READS and (missing or prefer_legacy):
             result = legacy_reader(tool_name, call_args)
         else:
             result = tool.function(**call_args)
+        if tool_name in HR_CALCULATION_TOOLS:
+            check_execution()
         tool.call_count += 1
         tool.last_called = datetime.now(timezone.utc)
         return result
@@ -502,6 +547,8 @@ def register_hr_service_tools():
         mudaqqiq = MudaqqiqAgent()
         registry = ToolRegistry.get_instance()
 
+        ceiling = sllr.HR_CALCULATION_ABS_LIMIT
+        numeric = {"type": "number", "minimum": -ceiling, "maximum": ceiling}
         hr_services = [
             ("calculate_end_of_service", "حساب مكافأة نهاية الخدمة بالريال وفق المواد 84 و85 و87 من نظام العمل", lambda **kwargs: mudaqqiq.calculate_eosb(
                 basic_wage=float(kwargs.get("basic_wage", 0.0)),
@@ -512,9 +559,9 @@ def register_hr_service_tools():
             ), {
                 "type": "object",
                 "properties": {
-                    "basic_wage": {"type": "number", "description": "الأجر الأساسي"},
-                    "gross_wage": {"type": "number", "description": "الأجر الفعلي الشامل"},
-                    "service_years": {"type": "number", "description": "مدة الخدمة بالسنوات"},
+                    "basic_wage": {**numeric, "description": "الأجر الأساسي"},
+                    "gross_wage": {**numeric, "description": "الأجر الفعلي الشامل"},
+                    "service_years": {**numeric, "description": "مدة الخدمة بالسنوات"},
                     "termination_reason": {"type": "string", "enum": ["resignation", "employer_termination"],
                                            "description": "سبب انتهاء العقد"},
                     "nationality": {"type": "string", "enum": ["saudi", "non_saudi"], "description": "الجنسية"},
@@ -528,9 +575,9 @@ def register_hr_service_tools():
             ), {
                 "type": "object",
                 "properties": {
-                    "wage": {"type": "number", "description": "الأجر الخاضع للاشتراك"},
-                    "basic_wage": {"type": "number", "description": "الأجر الأساسي"},
-                    "housing_allowance": {"type": "number", "description": "بدل السكن"},
+                    "wage": {**numeric, "description": "الأجر الخاضع للاشتراك"},
+                    "basic_wage": {**numeric, "description": "الأجر الأساسي"},
+                    "housing_allowance": {**numeric, "description": "بدل السكن"},
                     "nationality": {"type": "string", "enum": ["saudi", "non_saudi"], "description": "الجنسية"},
                 },
                 "required": ["basic_wage"],
@@ -542,9 +589,9 @@ def register_hr_service_tools():
             ), {
                 "type": "object",
                 "properties": {
-                    "basic_wage": {"type": "number", "description": "الأجر الأساسي"},
-                    "gross_wage": {"type": "number", "description": "الأجر الفعلي"},
-                    "overtime_hours": {"type": "number", "description": "عدد ساعات العمل الإضافي"},
+                    "basic_wage": {**numeric, "description": "الأجر الأساسي"},
+                    "gross_wage": {**numeric, "description": "الأجر الفعلي"},
+                    "overtime_hours": {**numeric, "description": "عدد ساعات العمل الإضافي"},
                 },
                 "required": ["basic_wage", "overtime_hours"],
             }),
@@ -554,7 +601,7 @@ def register_hr_service_tools():
             }, {
                 "type": "object",
                 "properties": {
-                    "service_years": {"type": "number", "description": "سنوات الخدمة المتصلة"},
+                    "service_years": {**numeric, "description": "سنوات الخدمة المتصلة"},
                 },
                 "required": ["service_years"],
             }),
@@ -565,7 +612,7 @@ def register_hr_service_tools():
             ), {
                 "type": "object",
                 "properties": {
-                    "days": {"type": "integer", "description": "عدد أيام فترة التجربة"},
+                    "days": {**numeric, "type": "integer", "description": "عدد أيام فترة التجربة"},
                     "is_extended": {"type": "boolean", "description": "هل تم التمديد باتفاق خطي صريح"},
                 },
                 "required": ["days"],
@@ -576,8 +623,8 @@ def register_hr_service_tools():
             ), {
                 "type": "object",
                 "properties": {
-                    "installment": {"type": "number", "description": "القسط الشهري للسلفة"},
-                    "monthly_wage": {"type": "number", "description": "الراتب الشهري الفعلي"},
+                    "installment": {**numeric, "description": "القسط الشهري للسلفة"},
+                    "monthly_wage": {**numeric, "anyOf": [{"maximum": 0}, {"minimum": 1e-18}], "description": "الراتب الشهري الفعلي"},
                 },
                 "required": ["installment", "monthly_wage"],
             }),

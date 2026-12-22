@@ -5,12 +5,14 @@ import re
 from decimal import Decimal
 from time import monotonic
 
+from execution_control import check_execution
 from memory.manager import MemoryManager
+from saudi_labor_law_rules import HR_CALCULATION_ABS_LIMIT
 
 
 _ARABIC = re.compile(r"[\u0621-\u064a]")
 _DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٬٫", "01234567890123456789,.")
-_NUMBER = r"[0-9]+(?:[,،][0-9]{3})*(?:\.[0-9]+)?"
+_NUMBER = r"[0-9]+(?:[,،][0-9]{3})*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
 _SAVE = re.compile(r"^(?:من فضلك\s+)?(?:احفظ\s+(?:في\s+)?(?:ذاكرتك(?:\s+الدائمة)?|الذاكرة\s+الدائمة)|تذ[كّ]+ر\s+دائم[اً]*)(?:\s+أن)?[\s:،]*(.*)", re.S)
 
 
@@ -237,7 +239,19 @@ def tool_result_text(value, *, instruction=True, depth=0):
 
 def _number(pattern, text):
     match = re.search(pattern, text, re.I)
-    return Decimal(match[1].replace(",", "").replace("،", "")) if match else None
+    if match is None:
+        return None
+    raw = match[1]
+    error = "القيمة العددية خارج حدود الحساب المدعومة."
+    if len(raw) > 37 or "e" in raw.lower():
+        raise ValueError(error)
+    digits = raw.replace(",", "").replace("،", "")
+    if len(digits.replace(".", "")) > 28:
+        raise ValueError(error)
+    value = Decimal(digits)
+    if value > HR_CALCULATION_ABS_LIMIT:
+        raise ValueError(error)
+    return value
 
 
 def _amount(label, text):
@@ -256,6 +270,7 @@ def _duration(text):
 
 def calculate_chat_request(query, *, recall_policies, mudaqqiq):
     """Return (tool, reply, elapsed_ms) for explicit calculations, or None."""
+    check_execution()
     text = query.translate(_DIGITS)
     basic = _amount(r"راتب(?:ه|ها)?\s+(?:الأساسي|الاساسي)|الراتب الأساسي|أجر(?:ه)? الأساسي|راتب(?:ه|ها)?|أجر(?:ه)?|salary", text)
     housing = _amount(r"بدل\s+(?:ال)?سكن|housing allowance", text)
@@ -321,5 +336,6 @@ def calculate_chat_request(query, *, recall_policies, mudaqqiq):
             lines.append(f"- {labels[key]}: {basic:,.2f} × {rate:g}% = **{amount:,.2f} {'SAR' if en else 'ر.س'}**")
         reply = "\n".join(lines)
     if tool:
+        check_execution()
         return tool, reply, round((monotonic() - started) * 1000)
     return None

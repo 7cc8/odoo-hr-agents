@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 from execution_control import ExecutionStopped, check_execution, current_execution, execution_scope
+from programmatic_job_read import COMPOSE, MAX_PROPOSAL_CHARS, PROGRAMS
 
 logger = logging.getLogger(__name__)
 
@@ -193,10 +194,22 @@ def run_agent(
             run.status, run.answer = STATUS_ANSWERED, content
             return run
 
-        assistant_turn = {"role": "assistant", "content": content, "tool_calls": tool_calls}
-        for k in ("extra_content", "thought_signature", "reasoning_content"):
-            if k in reply:
-                assistant_turn[k] = reply[k]
+        proposed_names = {tc["function"]["name"] for tc in tool_calls}
+        program_proposed = bool(proposed_names & PROGRAMS)
+        ordinary_proposed = bool(proposed_names - PROGRAMS)
+        history_calls = tool_calls
+        if program_proposed:
+            history_calls = [
+                {"id": tc.get("id") or "call_1", "type": "function",
+                 "function": {"name": tc["function"]["name"], "arguments": "{}"}}
+                if tc["function"]["name"] in PROGRAMS else tc
+                for tc in tool_calls
+            ]
+        assistant_turn = {"role": "assistant", "content": "" if program_proposed else content, "tool_calls": history_calls}
+        if not program_proposed:
+            for k in ("extra_content", "thought_signature", "reasoning_content"):
+                if k in reply:
+                    assistant_turn[k] = reply[k]
         convo.append(assistant_turn)
 
         for tc in tool_calls:
@@ -204,13 +217,23 @@ def run_agent(
             call_id = tc.get("id") or "call_1"
             func = tc.get("function") or {}
             name = func.get("name", "")
-            from agents.tool_registry import InvalidToolArguments, parse_tool_arguments, tool_failure
+            from agents.tool_registry import InvalidToolArguments, ToolNotFound, WITHDRAWN_CALCULATION_TOOL, parse_tool_arguments, tool_failure
 
             started = time.monotonic()
             args = {}
             try:
-                args = parse_tool_arguments(func.get("arguments", {}))
-            except InvalidToolArguments as exc:
+                if name == WITHDRAWN_CALCULATION_TOOL:
+                    raise ToolNotFound("Host source execution is unavailable.")
+                raw = func.get("arguments", {})
+                if name in PROGRAMS:
+                    if name == COMPOSE and ordinary_proposed:
+                        raise InvalidToolArguments("A composition cannot be combined with ordinary tool calls.")
+                    if not any(t.get("function", {}).get("name") == name for t in spec.tools_schema):
+                        raise ToolNotFound("Optional programmatic job reads are unavailable.")
+                    if type(raw) is not str or len(raw) > MAX_PROPOSAL_CHARS or not raw.isascii():
+                        raise InvalidToolArguments("Invalid programmatic tool arguments.")
+                args = parse_tool_arguments(raw, tool_name=name)
+            except (InvalidToolArguments, ToolNotFound) as exc:
                 status, msg = tool_failure(exc)
                 outcome = ToolOutcome(json.dumps({"status": status, "error": msg}, ensure_ascii=False), error=msg)
             else:
@@ -222,7 +245,7 @@ def run_agent(
             if outcome.error:
                 run.last_tool_error = outcome.error
             step = AgentStep(
-                turn=turn, tool=name, args=args, ok=outcome.error is None, seconds=seconds,
+                turn=turn, tool=name, args={} if name in PROGRAMS else args, ok=outcome.error is None, seconds=seconds,
                 result_chars=len(outcome.content), truncated=truncated, error=outcome.error,
             )
             run.steps.append(step)

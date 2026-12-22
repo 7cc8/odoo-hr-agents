@@ -132,7 +132,10 @@ async def _scoped_seraj_chat(
     c_id = payload.company_id
     c_name = payload.company_name
     from api.common import _safe_operation_id
+    from count_run import admit_web_run
+
     _safe_operation_id(op_id)
+    run = None
     try:
         with execution_scope(op_id) as control:
             op_id = srv.start_operation(
@@ -146,10 +149,13 @@ async def _scoped_seraj_chat(
                 operation_id=op_id,
             )
 
+            if c_id is not None and control.operation_id == op_id:
+                run = admit_web_run(control, op_id, payload.chat_id, payload.message)
             seraj = SerajLLMService()
             try:
                 reply = await await_execution(
                     control, seraj.chat_turn,
+                    candidate_deadline=run.authority.expires_at if run is not None else None,
                     user_query=payload.message,
                     chat_id=payload.chat_id,
                     user_name=payload.user_name or "المستخدم",
@@ -160,29 +166,42 @@ async def _scoped_seraj_chat(
                     **({"clarification_choice": payload.clarification_choice.model_dump()}
                        if payload.clarification_choice is not None else {}),
                 )
-                control.finish()
                 session = SerajSessionManager.get_instance().get_session(payload.chat_id)
-                approval_status = getattr(seraj, "last_approval_execution_status", None)
-                if approval_status in {"completed", "failed", "cancelled", "inconclusive"}:
-                    srv.update_operation_status(op_id, approval_status)
-                elif getattr(seraj, "last_task_status", None):
-                    srv.update_operation_status(op_id, seraj.last_task_status)
-                elif not session.pending_action and not session.pending_clarification:
-                    srv.update_operation_status(op_id, "completed")
+                if run is not None and run.required:
+                    snapshot = run.finish()
+                    control.check()
+                    srv.record_count_outcome(snapshot)
+                elif control.programmatic_read is not None:
+                    control.finish()
+                    srv.record_runtime_outcome(control.programmatic_read.finish())
+                else:
+                    control.finish()
+                    approval_status = getattr(seraj, "last_approval_execution_status", None)
+                    if approval_status in {"completed", "failed", "cancelled", "inconclusive"}:
+                        srv.update_operation_status(op_id, approval_status)
+                    elif getattr(seraj, "last_task_status", None):
+                        srv.update_operation_status(op_id, seraj.last_task_status)
+                    elif not session.pending_action and not session.pending_clarification:
+                        srv.update_operation_status(op_id, "completed")
             except asyncio.CancelledError:
                 stopped = control.stop("waiter_disconnected")
                 if stopped is not None:
-                    srv.stop_execution(op_id, stopped)
+                    srv.stop_execution(op_id, stopped, count_run=run, program=control.programmatic_read)
                 raise
             except ExecutionStopped as stopped:
-                srv.stop_execution(op_id, stopped)
+                srv.stop_execution(op_id, stopped, count_run=run, program=control.programmatic_read)
                 raise
     except ExecutionStopped as stopped:
-        return {"status": stopped.status, "operation_id": op_id, "chat_id": payload.chat_id,
-                "response": str(stopped), "operation": srv.get_operation(op_id)}
+        operation = srv.get_operation(op_id)
+        status = operation["status"] if operation and operation.get("runtime_outcome") else stopped.status
+        return {"status": status, "operation_id": op_id, "chat_id": payload.chat_id,
+                "response": str(stopped), "operation": operation}
     except SessionAccessError as exc:
         raise HTTPException(404, "الجلسة غير متاحة.") from exc
     except Exception as exc:
+        if run is not None and run.required:
+            srv.record_count_outcome(run.finish(failed=True))
+            raise HTTPException(status_code=500, detail="تعذر إكمال الاستعلام المحدد النطاق.") from None
         srv.emit_event(
             operation_id=op_id,
             agent="seraj",
@@ -397,6 +416,7 @@ async def chat_endpoint(req: ChatMessage, request: Request) -> Dict[str, Any]:
     audit_log_access("/api/chat", request, {"message_length": len(req.message)})
 
     try:
+        from agent_events_service import operation_state
         from agents.llm_provider import get_llm_provider
         from agents.tool_registry import ToolRegistry
         from memory.manager import MemoryManager
@@ -501,6 +521,7 @@ async def chat_endpoint(req: ChatMessage, request: Request) -> Dict[str, Any]:
                 "provider": actual_provider
             },
             "current_agent": "seraj",
+            "operation_state": operation_state({}),
         }
 
     except ExecutionStopped as stopped:
