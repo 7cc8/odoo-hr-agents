@@ -16,11 +16,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+from contextlib import contextmanager
+from tempfile import NamedTemporaryFile
+from threading import RLock
+from uuid import uuid4
 from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("llm_config_manager")
 
 CONFIG_PATH = Path("config/llm_config.json")
+_CONFIG_LOCK = RLock()
 
 PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
     "gemini": {
@@ -91,6 +96,8 @@ PROVIDER_PRESETS: Dict[str, Dict[str, Any]] = {
 DEFAULT_CONFIG: Dict[str, Any] = {
     "mode": "auto",  # "auto" (تبديل تلقائي ذكي) | "manual" (يدوي صريح)
     "active_provider": "local",  # "local" | "cloud"
+    "programmatic_tools_enabled": False,
+    "programmatic_tools_revision": "",
     "fallback_enabled": True,  # التراجع للقواعد عند تعطل المزودات
     "local": {
         "provider": "ollama",
@@ -120,6 +127,11 @@ def mask_api_key(key: Optional[str]) -> str:
 
 def load_llm_config() -> Dict[str, Any]:
     """تحميل الإعدادات مع دمج المتغيرات البيئية والقيم الافتراضية"""
+    with _CONFIG_LOCK:
+        return _load_llm_config()
+
+
+def _load_llm_config() -> Dict[str, Any]:
     config = dict(DEFAULT_CONFIG)
     config["local"] = dict(DEFAULT_CONFIG["local"])
     config["cloud"] = dict(DEFAULT_CONFIG["cloud"])
@@ -136,6 +148,11 @@ def load_llm_config() -> Dict[str, Any]:
                         config["active_provider"] = saved["active_provider"]
                     if "fallback_enabled" in saved:
                         config["fallback_enabled"] = bool(saved["fallback_enabled"])
+                    revision = saved.get("programmatic_tools_revision")
+                    if (saved.get("programmatic_tools_enabled") is True and isinstance(revision, str)
+                            and len(revision) == 32 and all(c in "0123456789abcdef" for c in revision)):
+                        config["programmatic_tools_enabled"] = True
+                        config["programmatic_tools_revision"] = revision
                     if "local" in saved and isinstance(saved["local"], dict):
                         config["local"].update(saved["local"])
                     if "cloud" in saved and isinstance(saved["cloud"], dict):
@@ -172,9 +189,28 @@ def load_llm_config() -> Dict[str, Any]:
     return config
 
 
+@contextmanager
+def programmatic_settings_boundary():
+    """Order a local program commit point with atomic operator settings updates."""
+    with _CONFIG_LOCK:
+        yield
+
+
 def save_llm_config(new_data: Dict[str, Any]) -> Dict[str, Any]:
     """حفظ الإعدادات بأمان في ملف json وتحديث البيئة"""
+    with _CONFIG_LOCK:
+        return _save_llm_config(new_data)
+
+
+def _save_llm_config(new_data: Dict[str, Any]) -> Dict[str, Any]:
     current = load_llm_config()
+    if "programmatic_tools_enabled" in new_data:
+        enabled = new_data["programmatic_tools_enabled"]
+        if type(enabled) is not bool:
+            raise ValueError("Programmatic tool setting must be a boolean")
+        if enabled != current.get("programmatic_tools_enabled", False):
+            current["programmatic_tools_enabled"] = enabled
+            current["programmatic_tools_revision"] = uuid4().hex if enabled else ""
 
     if "mode" in new_data and new_data["mode"] in ("auto", "manual"):
         current["mode"] = new_data["mode"]
@@ -225,8 +261,15 @@ def save_llm_config(new_data: Dict[str, Any]) -> Dict[str, Any]:
 
     # كتابة الإعدادات للملف
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(current, f, ensure_ascii=False, indent=2)
+    temporary = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False) as f:
+            temporary = Path(f.name)
+            json.dump(current, f, ensure_ascii=False, indent=2)
+        temporary.replace(CONFIG_PATH)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
     if current["local"].get("base_url"):
         os.environ["LLM_BASE_URL"] = current["local"]["base_url"]
@@ -244,6 +287,7 @@ def get_masked_llm_config() -> Dict[str, Any]:
         "mode": config.get("mode", "auto"),
         "active_provider": config.get("active_provider", "local"),
         "fallback_enabled": config.get("fallback_enabled", True),
+        "programmatic_tools_enabled": config.get("programmatic_tools_enabled") is True,
         "local": {
             "provider": config["local"].get("provider", "ollama"),
             "base_url": config["local"].get("base_url", "http://localhost:11434/v1"),
@@ -429,7 +473,7 @@ def chat_request_target(base_url: str) -> tuple[str, bool]:
 
 
 def open_provider_request(base_url: str, destination: str, api_key: str, *,
-                          timeout: float, data: bytes | None = None, native: bool = False):
+                          timeout: float, data: bytes | None = None, native: bool = False, local: bool = False):
     """Use one validated origin for credentialed discovery, probes and inference."""
     origin = _provider_origin(base_url.strip())
     if _provider_origin(destination) != origin:
@@ -438,12 +482,14 @@ def open_provider_request(base_url: str, destination: str, api_key: str, *,
     if scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("Provider credentials require HTTPS outside loopback")
     key = (api_key or "").strip()
-    if not key or any(c.isspace() or not 32 < ord(c) < 127 for c in key):
+    if local and (host not in {"127.0.0.1", "::1", "localhost"} or key or native):
+        raise ValueError("Local model route requires unsigned loopback")
+    if not local and (not key or any(c.isspace() or not 32 < ord(c) < 127 for c in key)):
         raise ValueError("Invalid provider credential configuration")
     headers = _provider_headers()
     if native:
         headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
-    else:
+    elif not local:
         headers["Authorization"] = f"Bearer {key}"
     request = urllib.request.Request(destination, data=data, headers=headers)
     try:

@@ -28,6 +28,12 @@
 
 </div>
 
+## الترخيص ونطاق الإصدار (License and release scope)
+
+الكود الأصلي للمشروع مرخّص بموجب [Mozilla Public License 2.0](LICENSE). راجع [NOTICE](NOTICE) لنطاق الترخيص وإشعارات المواد الخارجية.
+
+يتضمن هذا التوزيع نموذج استيراد موظفين ببيانات مرجعية اصطناعية. تبقى شاشات Cockpit وHQ وملفات الوكلاء وقوالب Excel ضمن النطاق، بينما لا تُشحن صفحات عروض التصميم التجريبية. راجع [ملاحظات الإصدار](RELEASE_NOTES.md) لحدود التأهيل والتحقق.
+
 ## 💡 لماذا odoo-hr-agents؟ (المشكلة والحل)
 
 ### 🛑 التحديات المؤلمة في إدارة موظفي Odoo بالطرق التقليدية:
@@ -573,7 +579,3 @@ pytest tests/test_labor_law_mudaqqiq_routing.py -v
 <div align="center">
 صُمم وطُوّر بأعلى معايير الأمان البرمجي لبيئات الأعمال والموارد البشرية السعودية 🇸🇦
 </div>
-
-## License
-
-The original source code is available under the [Mozilla Public License 2.0](LICENSE). See [NOTICE](NOTICE) for copyright and third-party licensing information.

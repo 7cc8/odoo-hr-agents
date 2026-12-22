@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 from appraisal_excel_import import check_appraisal_row, create_excel_appraisal
 from odoo_appraisal_write_gateway import OdooAppraisalWriteGateway
@@ -70,6 +70,7 @@ class ConnectionSettingsRequest(BaseModel):
 
 
 class LLMProviderSettingsRequest(BaseModel):
+    programmatic_tools_enabled: StrictBool | None = None
     mode: Optional[str] = "auto"  # "auto" | "manual"
     active_provider: Optional[str] = "local"  # "local" | "cloud"
     fallback_enabled: Optional[bool] = True
@@ -350,6 +351,8 @@ def update_llm_settings_endpoint(payload: LLMProviderSettingsRequest, request: R
             "model": payload.cloud_model or (saved["cloud"]["model"] if same_provider else preset["default_model"]),
         }
     }
+    if payload.programmatic_tools_enabled is not None:
+        update_data["programmatic_tools_enabled"] = payload.programmatic_tools_enabled
     if payload.cloud_api_key is not None:
         update_data["cloud"]["api_key"] = payload.cloud_api_key
 
@@ -487,7 +490,7 @@ def get_sijil_operation_detail_endpoint(identifier: str, request: Request) -> Di
         op = service.get_operation_detail(identifier)
         return {"status": "success", "operation": op}
     except Exception as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=404, detail="العملية غير متاحة.") from exc
 
 
 @router.get("/api/sijil/operation/{identifier}/pdf")
@@ -584,7 +587,9 @@ def get_agents_operations_endpoint(request: Request, limit: int = 30, offset: in
     if limit < 1 or offset < 0:
         raise HTTPException(status_code=422, detail="حجم الصفحة أو موضع البداية غير صالح.")
     operations, total = get_events_service().operations_page(limit, offset, q, group, visible=lambda op: _visible_operation(request, op))
-    return {"status": "success", "operations": operations, "total": total}
+    from agent_events_service import operation_state, public_event
+    return {"status": "success", "operations": [dict(public_event(op), operation_state=operation_state(op)) for op in operations],
+            "total": total}
 
 
 @router.get("/api/agents/operations/{operation_id}")
@@ -619,14 +624,18 @@ def get_agent_operation_events_endpoint(operation_id: str, request: Request, aft
     op = srv.get_operation(operation_id)
     from api.common import require_operation_owner
     require_operation_owner(request, op)
-    events = srv.get_operation_events(operation_id, after_seq=after) if op else []
+    if after < 0:
+        raise HTTPException(422, "تسلسل الأحداث غير صالح.")
+    from agent_events_service import operation_replay
+    state = op["operation_state"]
     return {
         "status": "success",
         "operation_id": operation_id,
-        "events": events,
-        "is_active": op.get("status") not in ("completed", "failed", "cancelled") if op else False,
-        "operation_status": op.get("status") if op else "unknown",
-        "operation_status_label": op.get("status_label") if op else "قيد المعالجة",
+        **operation_replay(op, after),
+        "is_active": not state["terminal"],
+        "operation_status": op.get("status", "unknown"),
+        "operation_status_label": op.get("status_label", "قيد المعالجة"),
+        "operation_state": state,
     }
 
 
@@ -641,11 +650,12 @@ def get_agent_traces_endpoint(operation_id: str, request: Request) -> Dict[str, 
     srv = get_events_service()
     op = srv.get_operation(operation_id)
     require_operation_owner(request, op)
-    events = srv.get_operation_events(operation_id) if op else []
+    events = op["events"]
     return {
         "operation_id": operation_id,
         "events": events,
         "total_events": len(events),
+        "operation_state": op["operation_state"],
         "operation_status": op.get("status", "unknown") if op else "unknown",
     }
 
@@ -660,33 +670,41 @@ async def stream_agent_operation_events(operation_id: str, request: Request):
     from api.common import require_operation_owner
     await asyncio.to_thread(require_operation_owner, request, srv.get_operation(operation_id))
 
-    async def event_generator():
-        last_seq = 0
-        heartbeat_ticks = 0
-        while True:
-            if await request.is_disconnected():
-                break
+    from agent_events_service import operation_replay
 
+    cursor = request.headers.get("Last-Event-ID") or request.query_params.get("after", "0")
+    if not re.fullmatch(r"[0-9]{1,18}", cursor):
+        raise HTTPException(422, "تسلسل الأحداث غير صالح.")
+
+    def frame(kind, data, seq=None):
+        event_id = f"id: {seq}\n" if seq is not None else ""
+        return f"{event_id}event: {kind}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+    async def event_generator():
+        last_seq = int(cursor)
+        heartbeat_ticks = 0
+        while not await request.is_disconnected():
             op = srv.get_operation(operation_id)
             try:
                 await asyncio.to_thread(require_operation_owner, request, op)
             except HTTPException:
                 break
-            events = srv.get_operation_events(operation_id, after_seq=last_seq) if op else []
-
-            for evt in events:
-                last_seq = max(last_seq, evt.get("sequence", 0))
-                data = json.dumps(evt, ensure_ascii=False)
-                yield f"event: agent_event\ndata: {data}\n\n"
-
-            if op and op.get("status") in ("completed", "failed", "cancelled", "inconclusive", "partial") and not events:
-                yield f"event: operation_ended\ndata: {json.dumps({'operation_id': operation_id, 'status': op.get('status')})}\n\n"
+            window = operation_replay(op, last_seq)
+            status = {"operation_id": operation_id, "status": op.get("status"),
+                      "operation_state": op["operation_state"], "last_sequence": window["last_sequence"]}
+            if window["replay_gap"]:
+                yield frame("snapshot_required", status)
                 break
+            for event in window["events"]:
+                last_seq = event["sequence"]
+                yield frame("agent_event", event, last_seq)
 
+            if op["operation_state"]["terminal"]:
+                yield frame("operation_ended", status)
+                break
             heartbeat_ticks += 1
             if heartbeat_ticks % 10 == 0:
-                yield f"event: ping\ndata: {json.dumps({'time': int(time.time())})}\n\n"
-
+                yield frame("ping", {"time": int(time.time())})
             await asyncio.sleep(0.5)
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
@@ -1198,6 +1216,9 @@ def post_agent_approve_endpoint(payload: AgentApprovalApiRequest, request: Reque
     with _owned_conversation(request, payload.chat_id, payload.operation_id, srv) as session, ExitStack() as stack:
         plan = session.pending_action if session else None
         if not plan or (payload.plan_id and payload.plan_id != plan.get("plan_id")) or (
+            payload.operation_id and plan.get("source_operation_id")
+            and payload.operation_id != plan["source_operation_id"]
+        ) or (
             not payload.plan_id and plan.get("source_operation_id")
             and payload.operation_id != plan["source_operation_id"]
         ):

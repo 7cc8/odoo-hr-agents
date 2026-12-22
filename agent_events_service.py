@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
+
 import os
 import re
 import json
@@ -143,6 +145,9 @@ STATUS_LABELS_AR: Dict[str, str] = {
     "documenting_audit": "يوثق العملية",
     "completed": "اكتمل",
     "failed": "تعذر التنفيذ",
+    "denied": "رُفض التنفيذ",
+    "timed_out": "انتهت مهلة التنفيذ",
+    "unknown": "حالة التنفيذ غير متاحة",
     "inconclusive": "النتيجة غير محسومة",
     "partial": "تنفيذ جزئي",
     "cancelled": "أُلغيت",
@@ -150,6 +155,70 @@ STATUS_LABELS_AR: Dict[str, str] = {
 }
 
 TERMINAL_OPERATION_STATUSES = frozenset({"completed", "failed", "cancelled", "inconclusive", "partial"})
+
+
+OPERATION_REPLAY_LIMIT = 200
+_WAITING_STATUS = {
+    "waiting_user_clarification": "needs_clarification",
+    "waiting_clarification": "needs_clarification",
+    "waiting_approval": "waiting_approval",
+}
+
+
+def operation_state(operation):
+    """Project runtime truth and identify the confidence of legacy-only status."""
+    outcome = public_event(operation.get("runtime_outcome"))
+    legacy = operation.get("status") or "unknown"
+    status = outcome["status"] if outcome else _WAITING_STATUS.get(legacy, legacy)
+    source = "runtime" if outcome else "legacy" if status != "unknown" else "unavailable"
+    return {
+        "version": 1,
+        "run_id": operation.get("operation_id"),
+        "status": status,
+        "status_label": STATUS_LABELS_AR.get(status, STATUS_LABELS_AR.get(legacy, status)),
+        "source": source,
+        "terminal": status in TERMINAL_OPERATION_STATUSES | {"denied", "timed_out", "unsupported", "rejected"},
+        "verified_completion": bool(
+            outcome and status == "completed"
+            and type(outcome.get("verified_deliverables")) is int
+            and outcome["verified_deliverables"] > 0
+            and outcome.get("missing_deliverables") == 0
+            and operation.get("operation_id")
+            and outcome.get("run_id") == operation["operation_id"]
+            and isinstance(outcome.get("evidence_refs"), list)
+            and all(isinstance(ref, str) and ref for ref in outcome["evidence_refs"])
+            and len(set(outcome["evidence_refs"])) >= outcome["verified_deliverables"]
+        ),
+        "runtime_outcome": outcome,
+        "stop_reason": operation.get("execution_stop") or (outcome or {}).get("stop_reason"),
+    }
+
+
+def public_event(event):
+    private = {"reasoning", "reasoningcontent", "privatereasoning", "hiddenreasoning", "thinking",
+               "thoughtsignature", "continuation", "continuationpayload", "privatecontinuationmetadata",
+               "prompt", "messages", "rawrecord", "rawrecords", "rawexception", "storagepath"}
+    def project(value):
+        if isinstance(value, dict):
+            return {key: project(data) for key, data in value.items()
+                    if re.sub(r"[^a-z0-9]", "", str(key).lower()) not in private}
+        if isinstance(value, list):
+            return [project(data) for data in value]
+        return value
+    return project(mask_audit_secrets(event))
+
+
+def operation_replay(operation, after):
+    events = operation.get("events", [])
+    first = events[0]["sequence"] if events else 0
+    last = events[-1]["sequence"] if events else 0
+    gap = after > last or (after != 0 and after < first - 1)
+    return {
+        "events": [] if gap else [event for event in events if event["sequence"] > after],
+        "first_sequence": first,
+        "last_sequence": last,
+        "replay_gap": gap,
+    }
 
 
 class AuditLogPersistenceError(RuntimeError):
@@ -362,15 +431,14 @@ class AgentEventsService:
                         evt["agent"] = agent_id
                         if op_id not in self.operation_events:
                             self.operation_events[op_id] = []
-                        self.operation_events[op_id].append(evt)
-
-                        raw_status = evt.get("status", "completed")
-                        # العمليات المحفوظة في السجل لا تظل عالقة في حالة جارية بل تكتمل
-                        if raw_status in ("in_progress", "executing_write", "analyzing_request", "inspecting_data", "matching_references"):
-                            clean_status = "completed"
-                        else:
-                            clean_status = raw_status
-
+                        history = self.operation_events[op_id]
+                        seq = evt.get("sequence", 0)
+                        if type(seq) is not int or seq < 0 or (history and seq <= history[-1]["sequence"]):
+                            continue
+                        evt["sequence"] = seq
+                        history.append(evt)
+                        del history[:-OPERATION_REPLAY_LIMIT]
+                        clean_status = "unknown"
                         if op_id not in self.operations:
                             self.operations[op_id] = {
                                 "operation_id": op_id,
@@ -382,7 +450,7 @@ class AgentEventsService:
                                 "session_target": evt.get("session_target"),
                                 "chat_id": evt.get("chat_id"),
                                 "status": clean_status,
-                                "status_label": STATUS_LABELS_AR.get(clean_status, "اكتمل"),
+                                "status_label": STATUS_LABELS_AR.get(clean_status, STATUS_LABELS_AR["unknown"]),
                                 "active_agent": agent_id,
                                 "company_id": evt.get("company_id"),
                                 "company_name": evt.get("company_name"),
@@ -392,18 +460,34 @@ class AgentEventsService:
                                 "plan": None,
                                 "clarification": None,
                             }
-                        else:
-                            if (not self.operations[op_id].get("execution_stop")
-                                    and clean_status in ("completed", "failed", "cancelled", "inconclusive", "partial")):
-                                self.operations[op_id]["status"] = clean_status
-                                self.operations[op_id]["status_label"] = STATUS_LABELS_AR.get(clean_status, "اكتمل")
-                                self.operations[op_id]["updated_at"] = evt.get("timestamp")
-                        if evt.get("event_type") == "execution_stopped":
-                            self.operations[op_id]["execution_stop"] = evt.get("metadata", {}).get("stop_reason", "cancelled")
+                        self._restore_status(self.operations[op_id], evt)
                     except Exception:
                         continue
         except Exception:
             pass
+
+    @staticmethod
+    def _restore_status(operation, event):
+        if operation.get("runtime_outcome") or operation.get("execution_stop"):
+            return
+        kind = event.get("event_type")
+        metadata = event.get("metadata") or {}
+        operation["updated_at"] = event.get("timestamp")
+        if kind not in ("runtime_outcome", "execution_stopped"):
+            if event.get("updates_operation_status", kind in {"preview", "checkpoint"}) and event.get("status") in _WAITING_STATUS:
+                operation["status"] = event["status"]
+                operation["status_label"] = STATUS_LABELS_AR[event["status"]]
+            return
+        status = event.get("status") or "unknown"
+        operation["status"] = status
+        operation["status_label"] = STATUS_LABELS_AR.get(status, status)
+        outcome = event.get("runtime_outcome")
+        if outcome is None and metadata.get("version") == 1:
+            outcome = {k: v for k, v in metadata.items() if k != "write_dispatched"}
+        if outcome and outcome.get("run_id") == operation["operation_id"]:
+            operation["runtime_outcome"] = outcome
+        if kind == "execution_stopped":
+            operation["execution_stop"] = metadata.get("stop_reason", "cancelled")
 
     def start_operation(
         self,
@@ -515,7 +599,8 @@ class AgentEventsService:
             description_ar = f"{agent}: {event_type}"
 
         with self._lock:
-            if self.operations.get(operation_id, {}).get("execution_stop"):
+            op = self.operations.get(operation_id, {})
+            if op.get("execution_stop") or op.get("runtime_outcome"):
                 return {}
             return self._emit_event_locked(
                 operation_id=operation_id,
@@ -571,7 +656,7 @@ class AgentEventsService:
     ) -> Dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         evt_list = self.operation_events.setdefault(operation_id, [])
-        seq = len(evt_list) + 1
+        seq = evt_list[-1]["sequence"] + 1 if evt_list else 1
         evt_id = f"evt_{operation_id}_{seq}"
 
         safe_result = mask_audit_secrets(result_ref) if result_ref else None
@@ -604,7 +689,10 @@ class AgentEventsService:
             "company_name": company_name,
             "connection_id": connection_id,
             "metadata": meta_dict,
+            "updates_operation_status": update_status,
         }
+        if "runtime_outcome" in kwargs:
+            event_data["runtime_outcome"] = kwargs["runtime_outcome"]
         operation = self.operations.get(operation_id, {})
         if operation:
             event_data["operation_type"] = operation.get("operation_type")
@@ -643,6 +731,7 @@ class AgentEventsService:
                     prev_evt["duration_ms"] = 120
 
         evt_list.append(event_data)
+        del evt_list[:-OPERATION_REPLAY_LIMIT]
 
         # تحديث العملية
         if operation_id in self.operations:
@@ -689,7 +778,46 @@ class AgentEventsService:
 
         return event_data
 
-    def _record_execution_stop_locked(self, op, stopped, *, require_persisted: bool = False) -> bool:
+    def _record_count_outcome_locked(self, op, snapshot, *, stopped=None):
+        if op.get("runtime_outcome"):
+            return op.get("audit_persisted", True)
+        fields = snapshot.event_fields()
+        persisted = True
+        metadata = fields if stopped is None else {
+            **fields, "stop_reason": stopped.reason, "write_dispatched": stopped.write_dispatched,
+        }
+        try:
+            self._emit_event_locked(
+                snapshot.run_id, "seraj", "runtime_outcome" if stopped is None else "execution_stopped",
+                snapshot.legacy_status, "انتهت عملية الاستعلام المحددة النطاق.",
+                metadata=metadata, require_persisted=True, runtime_outcome=fields,
+            )
+        except AuditLogPersistenceError:
+            persisted = False
+            op["status"] = snapshot.legacy_status
+            op["status_label"] = STATUS_LABELS_AR.get(snapshot.legacy_status, snapshot.legacy_status)
+            if self.agent_statuses["seraj"].get("active_operation_id") == snapshot.run_id:
+                self.agent_statuses["seraj"].update(active_operation_id=None, status_code="ready", status_label="جاهز")
+        op["runtime_outcome"] = fields
+        op["audit_persisted"] = persisted
+        if stopped is not None:
+            op["execution_stop"] = stopped.reason
+        return persisted
+
+    def record_runtime_outcome(self, snapshot, *, stopped=None):
+        """Project one authoritative runtime outcome onto the protected operation."""
+        with self._lock:
+            op = self.operations.get(snapshot.run_id)
+            if op and not op.get("execution_stop"):
+                self._record_count_outcome_locked(op, snapshot, stopped=stopped)
+
+    record_count_outcome = record_runtime_outcome
+
+    def _record_execution_stop_locked(self, op, stopped, *, require_persisted: bool = False, count_run=None) -> bool:
+        if count_run is not None and count_run.required:
+            return self._record_count_outcome_locked(
+                op, count_run.finish(stopped=stopped), stopped=stopped,
+            )
         persisted = True
         try:
             self._emit_event_locked(
@@ -730,15 +858,31 @@ class AgentEventsService:
             stopped = None
         if stopped is None:
             return None
-        self._record_execution_stop_locked(op, stopped, require_persisted=require_persisted)
+        collaboration = control.collaboration if control is not None else None
+        inspection = control.fahas_inspection if control is not None else None
+        effect = control.scoped_effect_finish if control is not None else None
+        if effect is not None:
+            self._record_count_outcome_locked(op, effect(stopped), stopped=stopped)
+        elif collaboration is not None:
+            self._record_count_outcome_locked(op, collaboration.finish(stopped=stopped), stopped=stopped)
+        elif inspection is not None:
+            self._record_count_outcome_locked(op, inspection.finish(None, stopped=stopped), stopped=stopped)
+        elif control is not None and control.programmatic_read is not None:
+            self._record_count_outcome_locked(op, control.programmatic_read.finish(stopped), stopped=stopped)
+        else:
+            self._record_execution_stop_locked(op, stopped, require_persisted=require_persisted,
+                                               count_run=control.count_run if control is not None else None)
         return dict(op)
 
-    def stop_execution(self, operation_id: str, stopped) -> None:
+    def stop_execution(self, operation_id: str, stopped, *, count_run=None, program=None) -> None:
         """Persist an accepted runtime stop once, even when the worker returns late."""
         with self._lock:
             op = self.operations.get(operation_id)
-            if op and not op.get("execution_stop"):
-                self._record_execution_stop_locked(op, stopped)
+            if op and not op.get("execution_stop") and not op.get("runtime_outcome"):
+                if program is not None:
+                    self._record_count_outcome_locked(op, program.finish(stopped), stopped=stopped)
+                else:
+                    self._record_execution_stop_locked(op, stopped, count_run=count_run)
 
     def request_execution_cancel(self, operation_id, control):
         # The caller holds the execution registry lock. No session lock is taken here.
@@ -848,7 +992,7 @@ class AgentEventsService:
         """تحديث حالة العملية مباشرة بأمان داخل الذاكرة."""
         with self._lock:
             if operation_id in self.operations:
-                if self.operations[operation_id].get("execution_stop"):
+                if self.operations[operation_id].get("execution_stop") or self.operations[operation_id].get("runtime_outcome"):
                     return
                 self.operations[operation_id]["status"] = status
                 self.operations[operation_id]["status_label"] = STATUS_LABELS_AR.get(status, status)
@@ -867,7 +1011,9 @@ class AgentEventsService:
             op = self.operations.get(operation_id)
             if op:
                 res = dict(op)
-                res["events"] = list(self.operation_events.get(operation_id, []))
+                if res.get("runtime_outcome"):
+                    res["runtime_outcome"] = deepcopy(res["runtime_outcome"])
+                res["events"] = [public_event(event) for event in self.operation_events.get(operation_id, [])]
                 if not res.get("pending_action"):
                     if res.get("plan"):
                         res["pending_action"] = res["plan"]
@@ -896,6 +1042,8 @@ class AgentEventsService:
                                 }
                         except Exception:
                             pass
+                res = public_event(res)
+                res["operation_state"] = operation_state(res)
                 return res
             
             # P3: البحث في القرص عند عدم وجود العملية في الذاكرة
@@ -928,7 +1076,12 @@ class AgentEventsService:
                     try:
                         evt = json.loads(line)
                         if evt.get("operation_id") == operation_id:
+                            seq = evt.get("sequence", 0)
+                            if type(seq) is not int or seq < 0 or (operation_events and seq <= operation_events[-1]["sequence"]):
+                                continue
+                            evt["sequence"] = seq
                             operation_events.append(evt)
+                            del operation_events[:-OPERATION_REPLAY_LIMIT]
                             # إنشاء بيانات العملية من أول حدث
                             if operation_data is None:
                                 operation_data = {
@@ -940,8 +1093,8 @@ class AgentEventsService:
                                 "session_owner": evt.get("session_owner"),
                                 "session_target": evt.get("session_target"),
                                 "chat_id": evt.get("chat_id"),
-                                    "status": evt.get("status", "completed"),
-                                    "status_label": STATUS_LABELS_AR.get(evt.get("status", "completed"), "اكتمل"),
+                                    "status": "unknown",
+                                    "status_label": STATUS_LABELS_AR["unknown"],
                                     "active_agent": evt.get("agent", "sijil"),
                                     "company_id": evt.get("company_id"),
                                     "company_name": evt.get("company_name"),
@@ -949,16 +1102,14 @@ class AgentEventsService:
                                     "requester": evt.get("requester", "المستخدم"),
                                     "plan_id": evt.get("plan_id"),
                                 }
-                            else:
-                                # تحديث آخر تحديث
-                                operation_data["updated_at"] = evt.get("timestamp")
-                                operation_data["status"] = evt.get("status", operation_data["status"])
-                                operation_data["status_label"] = STATUS_LABELS_AR.get(evt.get("status", operation_data["status"]), operation_data["status_label"])
+                            self._restore_status(operation_data, evt)
                     except Exception:
                         continue
             
             if operation_data and operation_events:
-                operation_data["events"] = operation_events
+                operation_data["events"] = [public_event(event) for event in operation_events]
+                operation_data = public_event(operation_data)
+                operation_data["operation_state"] = operation_state(operation_data)
                 return operation_data
             
             return None

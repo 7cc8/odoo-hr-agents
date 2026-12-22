@@ -131,7 +131,7 @@ def get_main_menu_keyboard() -> Dict[str, Any]:
     }
 
 
-def get_templates_menu_keyboard() -> Dict[str, Any]:
+def get_templates_menu_keyboard(*, synthetic: bool = False) -> Dict[str, Any]:
     buttons = [
         [{"text": "🏢 1. حمّل القالب الشامل لتأسيس المنشأة (Master)", "callback_data": "get_tpl:master"}],
         [
@@ -165,5 +165,12 @@ def get_templates_menu_keyboard() -> Dict[str, Any]:
             {"text": "🔙 عُد للقائمة الرئيسية", "callback_data": "menu:main"},
         ]
     ]
+    if synthetic:
+        for row in buttons[:-1]:
+            for button in row:
+                button["callback_data"] = button["callback_data"].replace("get_tpl:", "gen_tpl:", 1)
+        buttons.insert(-1, [{"text": "📥 القوالب المرفقة", "callback_data": "menu:templates"}])
+    else:
+        buttons.insert(-1, [{"text": "🧪 إنشاء ملف تجريبي", "callback_data": "menu:synthetic_templates"}])
     return {"inline_keyboard": buttons}
 

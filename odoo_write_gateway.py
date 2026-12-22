@@ -235,6 +235,8 @@ class OdooWriteGateway:
         args: List[Any],
         kwargs: Optional[Dict[str, Any]] = None,
         model: str = EMPLOYEE_MODEL,
+        *,
+        before_dispatch=None,
     ):
         if method not in _ALLOWED_METHODS:
             raise WriteGatewayError(f"Method not permitted by gateway: {method}")
@@ -249,9 +251,10 @@ class OdooWriteGateway:
             kwargs["context"] = {**kwargs.get("context", {}), "allowed_company_ids": [scope.company_id]}
         from execution_control import external_call
 
+        marker = (lambda: before_dispatch(model,method,args,kwargs or {})) if before_dispatch else None
         return external_call(
             self._models.execute_kw, self.db, self.uid, self._password, model, method, args, kwargs or {},
-            write=method != "read",
+            write=method != "read", before_dispatch=marker,
         )
 
     def get_session_info(self) -> Dict[str, Any]:
@@ -329,6 +332,8 @@ class OdooWriteGateway:
         record_id: int,
         values: Dict[str, Any],
         context: Optional[Dict[str, Any]] = None,
+        *,
+        before_dispatch=None,
     ) -> bool:
         if model not in ALLOWED_WRITE_MODELS:
             raise WriteGatewayError(f"Model not permitted by write gateway: {model}")
@@ -357,8 +362,10 @@ class OdooWriteGateway:
             if not isinstance(context, dict):
                 raise WriteGatewayError("context must be a dict when provided.")
             kwargs["context"] = context
-        result = self._call("write", [[record_id], values], kwargs, model=model)
-        return bool(result)
+        if before_dispatch is not None:
+            return require_update_acknowledgement(self._call(
+                "write", [[record_id], values], kwargs, model=model, before_dispatch=before_dispatch))
+        return bool(self._call("write", [[record_id], values], kwargs, model=model))
 
     def write_employee(
         self, employee_id: int, values: Dict[str, Any], context: Optional[Dict[str, Any]] = None

@@ -120,6 +120,8 @@ def _apply_sheet_styling(ws, title_text: str, columns_meta: List[Dict[str, Any]]
     ws.row_dimensions[3].height = 24
     for idx, val in enumerate(example_row, start=1):
         c = ws.cell(row=3, column=idx, value=val)
+        if isinstance(val, str) and not columns_meta[idx - 1].get("formula"):
+            c.data_type = "s"
         c.font = FONT_EXAMPLE
         c.fill = FILL_EXAMPLE
         c.alignment = ALIGN_CENTER
@@ -150,6 +152,8 @@ def _build_reference_sheet(wb, ref_catalog: Dict[str, List[str]]) -> openpyxl.wo
         # Values
         for r_idx, val in enumerate(items, start=2):
             val_c = ws.cell(row=r_idx, column=col_idx, value=val)
+            if isinstance(val, str):
+                val_c.data_type = "s"
             val_c.font = FONT_DATA
             val_c.alignment = ALIGN_RIGHT
             val_c.border = BORDER_THIN
@@ -643,7 +647,16 @@ def _safe_save_workbook(wb: openpyxl.Workbook, out_path: Path) -> Path:
             )
 
 
-def build_standalone_template(spec: Dict[str, Any], ref_catalog: Dict[str, List[str]], out_path: Path) -> None:
+def _mark_synthetic(wb):
+    source = wb.create_sheet("Source", 0)
+    source["A1"] = "SYNTHETIC DEMONSTRATION DATA — NO LIVE ODOO DATA"
+    source["A2"] = "بيانات تجريبية فقط. لا يتضمن الملف بيانات Odoo الفعلية."
+    source.column_dimensions["A"].width = 75
+    wb.active = source
+
+
+def build_standalone_template(spec: Dict[str, Any], ref_catalog: Dict[str, List[str]],
+                              out_path: Path, *, synthetic: bool = False) -> None:
     """Builds a single modular .xlsx template file."""
     wb = openpyxl.Workbook()
     # Remove default sheet
@@ -676,11 +689,14 @@ def build_standalone_template(spec: Dict[str, Any], ref_catalog: Dict[str, List[
             col_letter = get_column_letter(col_idx)
             dv.add(f"{col_letter}4:{col_letter}500")
 
+    if synthetic:
+        _mark_synthetic(wb)
     saved_path = _safe_save_workbook(wb, out_path)
     print(f"  [OK] Generated Modular: {saved_path.name}")
 
 
-def build_master_onboarding_workbook(specs: List[Dict[str, Any]], ref_catalog: Dict[str, List[str]], out_path: Path) -> None:
+def build_master_onboarding_workbook(specs: List[Dict[str, Any]], ref_catalog: Dict[str, List[str]],
+                                     out_path: Path, *, synthetic: bool = False) -> None:
     """Builds the comprehensive multi-tab Master Onboarding Workbook for new clients."""
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -730,11 +746,13 @@ def build_master_onboarding_workbook(specs: List[Dict[str, Any]], ref_catalog: D
     # 3. Add Reference Tab at the end
     _build_reference_sheet(wb, ref_catalog)
 
+    if synthetic:
+        _mark_synthetic(wb)
     saved_master = _safe_save_workbook(wb, out_path)
     print(f"\n🌟 [MASTER SUCCESS] Generated Master Onboarding Template at:\n   --> {saved_master}\n")
 
 
-def generate_all(output_dir: Path) -> None:
+def generate_all(output_dir: Path, *, workbook: str | None = None) -> None:
     """Generate the full suite in a new directory using synthetic data."""
     output_dir.mkdir(parents=True, exist_ok=False)
     modular_dir = output_dir / "modular"
@@ -790,6 +808,16 @@ def generate_all(output_dir: Path) -> None:
         get_gr_transactions_spec(),
     ]
 
+    if workbook is not None:
+        matches = [spec for spec in all_specs if spec["file_name"] == workbook]
+        if workbook == "Master_Client_Onboarding_Template.xlsx":
+            build_master_onboarding_workbook(all_specs, ref_catalog, master_dir / workbook, synthetic=True)
+        elif matches:
+            build_standalone_template(matches[0], ref_catalog, modular_dir / workbook, synthetic=True)
+        else:
+            raise ValueError("Unknown workbook selection")
+        return
+
     # 3. Generate Modular standalone templates
     print("\n--- Generating 13 Modular Standalone Templates ---")
     for spec in all_specs:
@@ -812,8 +840,11 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="Generate synthetic Odoo HR workbooks offline")
     parser.add_argument("--output-dir", type=Path, required=True, help="New directory for generated workbooks")
+    parser.add_argument("--workbook", help="Generate one catalog workbook with a synthetic source label")
     args = parser.parse_args()
     try:
-        generate_all(args.output_dir)
+        generate_all(args.output_dir, workbook=args.workbook)
+    except ValueError:
+        parser.exit(2, "Unknown workbook selection\n")
     except OSError as exc:
         parser.exit(1, f"Unable to generate workbooks: {exc.strerror or type(exc).__name__}\n")

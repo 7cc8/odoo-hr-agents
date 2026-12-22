@@ -143,6 +143,12 @@ class MuslehDecisionResult:
         }
 
 
+@dataclass(frozen=True)
+class ReferenceDiagnosis:
+    finding: str
+    unresolved_cause: str
+
+
 class MuslehService:
     """
     الواجهة التنفيذية لوكيل الإصلاح الذاتي وحل المشكلات: «مصلح» (Musleh Engine).
@@ -159,6 +165,15 @@ class MuslehService:
     # =========================================================================
     # 1. الدخول الصارم وفحص الصف (Strict Entry Point)
     # =========================================================================
+
+    @classmethod
+    def diagnose_verified_reference_failure(cls, requested_label: str,
+                                            observed_candidate: str | None) -> ReferenceDiagnosis:
+        """Assess a verified missing lookup and an optional scoped candidate without healing."""
+        candidate, score = cls._find_fuzzy_match(requested_label,
+                                                 [observed_candidate] if observed_candidate else [])
+        finding = "possible_label_mismatch" if candidate and score < 1.0 else REFERENCE_NOT_FOUND
+        return ReferenceDiagnosis(finding, "A changed label or an absent record could explain the lookup.")
 
     def diagnose_and_heal_row(
         self,

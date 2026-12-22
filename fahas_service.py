@@ -704,14 +704,14 @@ class FahasAgent:
             ):
                 return {"status": "schema_drift"}
             check_execution()
-            rows = repo._execute_kw(model, "search_read", [[
-                ["company_id", "=", company], ["id", ">", after_id],
-            ]], {
+            query = [["company_id", "=", company], ["id", ">", after_id]]
+            options = {
                 "context": {"allowed_company_ids": [company]},
                 "fields": [field.name for field in requirement.fields],
                 "limit": limit + 1,
                 "order": "id asc",
-            })
+            }
+            rows = repo._execute_kw(model, "search_read", [query], options)
         except _RPC_FAILURES as exc:
             return CapabilityProfile(requirement, status=classify_read_failure(exc, model))
 
@@ -755,12 +755,20 @@ class FahasAgent:
                 continue
             records.append(record)
             next_after_id = row_id
-        return {
+        result = {
             "model": model,
             "records": records,
             "next_after_id": next_after_id if len(rows) > limit else None,
             "truncated_fields": trimmed,
         }
+        from execution_control import current_execution
+
+        control = current_execution()
+        if control is not None and control.fahas_inspection is not None:
+            from fahas_inspection import record_inspection_page
+
+            record_inspection_page(model, {"domain": query, "options": options}, result)
+        return result
 
     def count_employee_contract_coverage(self, company_id, connection_id=None):
         """Count active employees and contract coverage without reading individual contracts."""

@@ -598,8 +598,8 @@ class SijilAuditService:
                                 "session_owner": first_e.get("session_owner"),
                                 "session_target": first_e.get("session_target"),
                                 "chat_id": first_e.get("chat_id"),
-                                "status": last_e.get("status", "completed"),
-                                "status_label": last_e.get("status_label", "اكتمل"),
+                                "status": last_e.get("status", "unknown"),
+                                "status_label": last_e.get("status_label", "حالة التنفيذ غير متاحة"),
                                 "company_id": first_e.get("company_id"),
                                 "company_name": first_e.get("company_name"),
                                 "connection_id": first_e.get("connection_id", "default"),
@@ -1343,8 +1343,8 @@ class SijilAuditService:
                         "operation_type": first_e.get("operation_type", "operation"),
                         "session_owner": first_e.get("session_owner"),
                         "session_target": first_e.get("session_target"),
-                        "status": last_e.get("status", "completed"),
-                        "status_label": last_e.get("status_label", "اكتمل"),
+                        "status": last_e.get("status", "unknown"),
+                        "status_label": last_e.get("status_label", "حالة التنفيذ غير متاحة"),
                         "company_id": first_e.get("company_id", 15),
                         "company_name": first_e.get("company_name", "شركة النخبة الذكية للتقنية"),
                         "connection_id": first_e.get("connection_id", "default"),
@@ -1377,12 +1377,14 @@ class SijilAuditService:
                     "title": evt.get("description_ar", "حدث تشغيلي"),
                     "description": evt.get("description_ar", "حدث تشغيلي"),
                     "inputs": f"نوع الحدث: {evt.get('event_type')}",
-                    "outputs": json.dumps(evt.get("result_ref"), ensure_ascii=False) if evt.get("result_ref") else "اكتمل بنجاح دون أخطاء",
-                    "status": "error" if evt.get("status") in ("failed", "odoo_rejected") else "success",
+                    "outputs": json.dumps(evt.get("result_ref"), ensure_ascii=False) if evt.get("result_ref") else "—",
+                    "status": "error" if evt.get("status") in ("failed", "odoo_rejected") else evt.get("status", "unknown"),
                     "source": f"agent_events_service ({evt.get('event_id', f'seq_{idx}')})",
                 })
 
-            final_status_code = agent_op.get("status", "completed")
+            from agent_events_service import operation_state
+            state = operation_state(agent_op)
+            final_status_code = state["status"]
             outcome = agent_op.get("result")
             if isinstance(outcome, dict) and "readback_verified" in outcome:
                 evidence = outcome["readback_verified"]
@@ -1393,7 +1395,11 @@ class SijilAuditService:
                      and isinstance(event.get("metadata"), dict) and "readback_verified" in event["metadata"]),
                     None,
                 )
-            is_success = final_status_code in ("completed", "success")
+            if state["source"] == "runtime":
+                is_success = state["verified_completion"]
+                evidence = True if is_success else None
+            else:
+                is_success = evidence is True and final_status_code in ("completed", "success")
 
             digest_src = f"{ident}:{ts_start}:{final_status_code}:{len(events)}"
             digest = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:24].upper()
@@ -1405,7 +1411,9 @@ class SijilAuditService:
                 "plan_version": "v1.0 (معتمدة)",
                 "operation_type": f"عملية وكلاء ({agent_op.get('operation_type', 'استعلام وتنسيق')})",
                 "operation_type_code": agent_op.get("operation_type", "agents_op"),
-                "final_status": agent_op.get("status_label") or "الحالة غير مسجلة",
+                "final_status": state["status_label"],
+                "operation_state": state,
+                "runtime_outcome": state["runtime_outcome"],
                 "final_status_code": final_status_code,
                 "scope": {
                     "connection_id": agent_op.get("connection_id", "default"),
@@ -1430,7 +1438,7 @@ class SijilAuditService:
                 "execution_result": {
                     "success": is_success,
                     "label": "تم تنفيذ مجريات العملية بنجاح" if is_success else "تعذر إكمال العملية أو تم إيقافها",
-                    "details": agent_op.get("error") or "تمت معالجة كافة الخطوات وتوثيقها دون انقطاع.",
+                    "details": state["status_label"],
                 },
                 "verification_result": self._verification(evidence),
                 "timeline": timeline,
@@ -1450,7 +1458,7 @@ class SijilAuditService:
                 "technical_details": {
                     "log_provenance": "logs/agent_operations_log.jsonl",
                     "sha256_digest": f"SIJIL-PROOF-{digest}",
-                    "sanitized_json": self._mask_secrets(agent_op),
+                    "sanitized_json": state,
                 },
             }
 

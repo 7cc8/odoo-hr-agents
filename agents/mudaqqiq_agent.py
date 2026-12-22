@@ -23,7 +23,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -89,6 +89,29 @@ class ComplianceViolation:
     severity: str
     suggested_fix_ar: Optional[str] = None
     can_be_fixed: bool = True
+
+
+@dataclass(frozen=True)
+class ReviewedReference:
+    """Reference metadata supplied by the internal review boundary, independent of retrieved text."""
+    source_ref: str
+    reviewed_by: str | None
+    scope: tuple | None
+    model: str | None
+    effective_from: date | None
+    effective_until: date | None
+
+
+@dataclass(frozen=True)
+class ReferenceAssessment:
+    source_ref: str
+    reviewed: bool
+    applicability: str
+
+    @property
+    def establishes_current_compliance(self):
+        # This boundary assesses whether a supplied reference is usable for review.
+        return False
 
 
 class MudaqqiqAgent(BaseAgent):
@@ -761,6 +784,24 @@ class MudaqqiqAgent(BaseAgent):
     # ============================================================================
     # Public API
     # ============================================================================
+
+    @staticmethod
+    def assess_reviewed_reference(reference: ReviewedReference, *, observed_scope: tuple,
+                                  observed_model: str, on: date) -> ReferenceAssessment:
+        reviewed = bool(reference.source_ref and reference.reviewed_by)
+        start, end = reference.effective_from, reference.effective_until
+        if not reviewed:
+            applicability = "unverified"
+        elif (reference.scope is None or reference.model is None or type(start) is not date
+              or type(end) is not date or start > end):
+            applicability = "applicability_unknown"
+        elif (reference.scope, reference.model) != (observed_scope, observed_model):
+            applicability = "out_of_scope"
+        elif not start <= on <= end:
+            applicability = "stale" if on > end else "not_yet_effective"
+        else:
+            applicability = "supported_for_review"
+        return ReferenceAssessment(reference.source_ref, reviewed, applicability)
 
     def verify_compliance(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """

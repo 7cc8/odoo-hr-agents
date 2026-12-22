@@ -48,14 +48,14 @@ from bot.client import (
     DEFAULT_COMPANY_ID,
 )
 from bot.keyboards import get_main_menu_keyboard, get_templates_menu_keyboard
-from bot.media_handlers import handle_excel_document, handle_voice_message, execute_via_backend_api
+from bot.media_handlers import claim_pending_confirmation, handle_excel_document, handle_voice_message, execute_via_backend_api
 from bot.domain_wizards import *
 from bot.navigation import *
 from bot.callbacks import handle_callback_dispatch
 
 logger = logging.getLogger("telegram_bot")
 
-def _telegram_seraj_access(chat_id, user_id, service=None, **message):
+def _telegram_seraj_access(chat_id, user_id, service=None, *, present=False, **message):
     from hashlib import sha256
     from odoo_config_manager import resolve_odoo_connection, use_odoo_scope
     from seraj_session_manager import SerajSessionManager, use_session_owner
@@ -67,7 +67,19 @@ def _telegram_seraj_access(chat_id, user_id, service=None, **message):
     with use_session_owner(owner), use_odoo_scope(scope):
         if service is None:
             return SerajSessionManager.get_instance().find_session(session_id)
-        return service.chat_turn(chat_id=session_id, connection_id="default", **message)
+        reply = service.chat_turn(chat_id=session_id, connection_id="default", **message)
+        if not present or not reply:
+            return reply
+        from html import escape
+        from agent_events_service import operation_state
+        session = SerajSessionManager.get_instance().find_session(session_id)
+        legacy = getattr(service, "last_count_status", None) or getattr(service, "last_task_status", None) or (
+            "waiting_clarification" if session and session.pending_clarification else
+            "waiting_approval" if session and session.pending_action else "unknown"
+        )
+        state = operation_state({"status": legacy})
+        label = f'<b>{state["status_label"]}</b>\n' if state["status"] != "unknown" else ""
+        return label + escape(reply)
 
 
 def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
@@ -90,6 +102,8 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
         try:
             updates = bot.get_updates(offset=offset, timeout=10)
             for u in updates:
+                if offset is not None and u["update_id"] < offset:
+                    continue
                 offset = u["update_id"] + 1
 
                 # Handle callback queries (Inline Button clicks)
@@ -258,11 +272,13 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                             execute_leave_via_service(bot, chat_id, pending_leave["token"], msg_id)
                             continue
 
-                        pending = PENDING_CONFIRMATIONS.get(str(chat_id))
+                        pending, rejection = claim_pending_confirmation(
+                            chat_id, user_id, (m.get("reply_to_message") or {}).get("message_id")
+                        )
+                        if rejection:
+                            bot.send_message(chat_id, rejection, reply_to_message_id=msg_id)
+                            continue
                         if pending:
-                            if pending.get("user_id") != str(user_id):
-                                continue
-                            PENDING_CONFIRMATIONS.pop(str(chat_id), None)
                             execute_via_backend_api(
                                 bot,
                                 chat_id,
@@ -284,7 +300,7 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                                 if seraj_llm.is_configured():
                                     ai_answer = _telegram_seraj_access(
                                         chat_id, user_id, seraj_llm,
-                                        user_query=text,
+                                        present=True, user_query=text,
                                         user_name=user_name,
                                     )
                                     if ai_answer:
@@ -326,7 +342,7 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                                 if seraj_llm.is_configured() and clean_text in ("الغاء", "إلغاء", "تراجع", "cancel"):
                                     ai_answer = _telegram_seraj_access(
                                         chat_id, user_id, seraj_llm,
-                                        user_query=text,
+                                        present=True, user_query=text,
                                         user_name=user_name,
                                     )
                                     if ai_answer:
@@ -593,7 +609,7 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                             if seraj_llm.is_configured():
                                 ai_answer = _telegram_seraj_access(
                                     chat_id, user_id, seraj_llm,
-                                    user_query=text,
+                                    present=True, user_query=text,
                                     user_name=user_name,
                                 )
                                 if ai_answer:
@@ -603,8 +619,8 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                                         reply_to_message_id=msg_id,
                                     )
                                     continue
-                    except Exception as e_clar:
-                        logger.warning(f"Error handling pending Seraj clarification: {e_clar}")
+                    except Exception:
+                        logger.warning("Seraj clarification could not be processed")
 
                     # 3. Start or Menu commands (Strictly explicit request for buttons/menu)
                     explicit_menu_commands = ("/start", "/help", "/menu", "القائمة", "قائمة", "أزرار", "ازرار", "خيارات", "menu", "buttons")
@@ -676,7 +692,7 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                         if seraj_llm.is_configured():
                             ai_answer = _telegram_seraj_access(
                                 chat_id, user_id, seraj_llm,
-                                user_query=text,
+                                present=True, user_query=text,
                                 user_name=user_name,
                             )
                             if ai_answer:
@@ -686,8 +702,8 @@ def run_telegram_bot_polling(poll_interval: float = 1.5) -> None:
                                     reply_to_message_id=msg_id,
                                 )
                                 continue
-                    except Exception as e_llm:
-                        logger.warning(f"Seraj LLM response generation failed: {e_llm}")
+                    except Exception:
+                        logger.warning("Seraj conversation could not be processed")
 
                     # Keep navigation available when the conversational provider cannot answer.
                     if any(w in clean_text for w in ("أزرار", "ازرار", "قائمة", "menu", "buttons")):

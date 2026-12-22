@@ -6,7 +6,6 @@
 2. المسترجع المحلي LocalRAG مع مواد نظام العمل والبحث عبر FTS5.
 3. مدير التوكنات TokenManager والنافذة المنزلقة Sliding Window.
 4. مدير نقاط التفتيش CheckpointManager وحزمة التصعيد EscalationContextPackage.
-5. المحلل الحسابي المعزول SafeCodeSandbox ومنع الاختراق الأمني.
 6. قاطع الميزانية BudgetLimiter.
 7. محاسب التكلفة CostAuditor والمسار /api/telemetry/cost.
 8. عدم استدعاء فاحص في الأسئلة الحوارية والاستنتاجية المباشرة.
@@ -19,7 +18,6 @@ from memory.manager import MemoryManager
 from memory.local_rag import LocalRAG
 from agents.token_manager import TokenManager
 from agents.checkpoint_manager import CheckpointManager
-from agents.code_sandbox import SafeCodeSandbox
 from agents.budget_limiter import BudgetLimiter
 from agents.cost_auditor import CostAuditor
 from agents.tool_registry import ToolRegistry
@@ -100,24 +98,18 @@ def test_checkpoint_and_escalation():
 
 
 def test_code_sandbox_security_and_execution():
-    """التحقق من المحلل الحسابي المعزول وتطبيق حظر الاختراق."""
-    # 1. كود سليم
-    valid_code = "salary = 10000\nyears = 5\nresult = salary * years * 0.5"
-    res1 = SafeCodeSandbox.execute(valid_code)
-    assert res1["status"] == "success"
-    assert res1["result"] == 25000.0
+    """The retired tool stays hidden and cannot dispatch through the registry."""
+    from agents.tool_registry import ToolNotFound, register_all_tools
 
-    # 2. حظر الاستيراد
-    res2 = SafeCodeSandbox.execute("import os\nresult = 1")
-    assert res2["status"] == "security_violation"
-
-    # 3. حظر استدعاء open
-    res3 = SafeCodeSandbox.execute("f = open('secret.txt')")
-    assert res3["status"] == "security_violation"
-
-    # 4. التحقق من تسجيل الأداة في ToolRegistry
+    register_all_tools()
     reg = ToolRegistry.get_instance()
-    assert reg.has_tool("run_hr_calculation_sandbox")
+    assert not reg.has_tool("run_hr_calculation_sandbox")
+    for agent in ("seraj", "mudaqqiq", "fahas"):
+        assert all(schema["function"]["name"] != "run_hr_calculation_sandbox"
+                   for schema in reg.get_tools_schema(agent))
+        with pytest.raises(ToolNotFound):
+            reg.execute_tool("run_hr_calculation_sandbox", agent, {"code": "result = 2"})
+
 
 
 def test_budget_limiter():

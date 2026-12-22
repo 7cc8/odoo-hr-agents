@@ -323,20 +323,24 @@ class TelegramBotClient:
         chat_id: int | str,
         file_path: Path,
         caption: Optional[str] = None,
+        *,
+        content: bytes | None = None,
+        timeout: float = 45.0,
     ) -> Dict[str, Any]:
-        """Sends an Excel or PDF document directly to Telegram chat."""
+        """Send a document; callers may supply a previously verified byte snapshot."""
         try:
             import httpx
             mime_type = {
                 ".pdf": "application/pdf",
                 ".html": "text/html",
             }.get(file_path.suffix.lower(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-            with open(file_path, "rb") as f:
+            from contextlib import nullcontext
+            with (open(file_path, "rb") if content is None else nullcontext(content)) as f:
                 resp = httpx.post(
                     f"{self.base_url}/sendDocument",
                     data={"chat_id": str(chat_id), "caption": caption or "", "parse_mode": "HTML"},
                     files={"document": (Path(file_path).name, f, mime_type)},
-                    timeout=45.0,
+                    timeout=timeout,
                 )
                 return resp.json()
         except Exception as exc:

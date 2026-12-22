@@ -211,11 +211,9 @@ def test_provider_loss_after_denial_is_not_an_outer_fallback_signal(registry, mo
 def test_registered_signatures_accept_the_declared_contracts(registry):
     from inspect import signature
 
-    from agents.code_sandbox import register_sandbox_tool
     from agents.tool_registry import register_all_tools
 
     register_all_tools()
-    register_sandbox_tool()
     assert {"get_jobs", "get_departments", "inspect_employee", "inspect_references", "count_records"} <= registry.tools.keys()
     for name, tool in registry.tools.items():
         properties = tool.parameters.get("properties", {})

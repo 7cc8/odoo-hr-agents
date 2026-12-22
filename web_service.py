@@ -422,26 +422,31 @@ def get_companies_diagram_html() -> str:
     return get_main_dashboard_html()
 
 
+def _experimental_view(path: Path) -> HTMLResponse:
+    try:
+        return HTMLResponse(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return HTMLResponse(
+            '<h1>الصفحة التجريبية غير متوفرة</h1>'
+            '<p><a href="/dashboard">العودة إلى مركز العمليات</a></p>',
+            status_code=404,
+        )
+
+
 @app.get("/design-preview", response_class=HTMLResponse)
-def get_design_preview_html() -> str:
-    """Returns the improved design preview (unslopped version)."""
-    return (Path(__file__).parent / "frontend" / "temp" / "design_preview.html").read_text(encoding="utf-8")
+def get_design_preview_html() -> HTMLResponse:
+    return _experimental_view(FRONTEND_DIR / "temp" / "design_preview.html")
 
 
 @app.get("/proposals", response_class=HTMLResponse)
-def get_agents_proposals_html() -> str:
-    """Returns the interactive showcase for the 8 agents redesign proposals."""
-    return (Path(__file__).parent / "frontend" / "temp" / "agents_redesign_proposals.html").read_text(encoding="utf-8")
+def get_agents_proposals_html() -> HTMLResponse:
+    return _experimental_view(FRONTEND_DIR / "temp" / "agents_redesign_proposals.html")
 
 
 @app.get("/moxen-sample", response_class=HTMLResponse)
 @app.get("/moxen", response_class=HTMLResponse)
-def get_moxen_sample_html() -> str:
-    """Returns the standalone interactive showcase of the 10 Moxen Motion components."""
-    sample_file = Path(__file__).parent / "frontend" / "moxen_sample.html"
-    if sample_file.exists():
-        return sample_file.read_text(encoding="utf-8")
-    return "<h1>ملف moxen_sample.html غير متوفر</h1>"
+def get_moxen_sample_html() -> HTMLResponse:
+    return _experimental_view(FRONTEND_DIR / "moxen_sample.html")
 
 
 @app.get("/odoo-hr-hq", response_class=HTMLResponse)

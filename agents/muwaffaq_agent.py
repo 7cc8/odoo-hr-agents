@@ -417,6 +417,10 @@ class MuwaffaqAgent(BaseAgent):
                 out.append(ch)
         return "".join(out)
 
+    def compare_verified_label(self, query: str, record_id: int, label: str) -> bool:
+        """Compare one verified candidate without invoking optional model strategies."""
+        return bool(self._exact_match(query, [{"id": record_id, "name": label}]))
+
     def _exact_match(self, query: str, candidates: List[Any]) -> List[MatchCandidate]:
         """مطابقة دقيقة 100% (مع دعم تطبيع الهمزات والتاء المربوطة)"""
         matches = []
